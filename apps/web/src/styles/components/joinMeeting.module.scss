@@ -2,9 +2,25 @@
 
 .joinMeeting {
   width: 50%;
+  padding: 0 20px;
   background-color: #fff;
   @include mixins.center;
   flex-direction: column;
+
+  button {
+    margin-top: 0.5em;
+  }
+}
+
+.label {
+  margin-bottom: 0.5em;
+}
+
+// Keeps its height when empty so the button does not jump when a message appears.
+.error {
+  min-height: 1.5em;
+  margin-top: 0.5em;
+  color: #c00;
 }
 
 @media (max-width: 1200px) {

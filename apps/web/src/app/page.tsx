@@ -2,25 +2,19 @@
 
 import { Fragment } from "react";
 
-import CreateMeeting from "@/components/CreateMeeting";
 import JoinMeeting from "@/components/JoinMeeting";
 import MediaNotice from "@/components/MediaNotice";
-import Notification from "@/components/Notification";
-import { useSocketContext } from "@/contexts/SocketContext";
+import NewMeeting from "@/components/NewMeeting";
 import classes from "@/styles/pages/callReadyPage.module.scss";
 
-export default function CallReadyPage() {
-  const { call, callAccepted } = useSocketContext();
-
+export default function HomePage() {
   return (
     <Fragment>
       <MediaNotice />
       <div className={classes.layout}>
         <JoinMeeting />
-        <CreateMeeting />
+        <NewMeeting />
       </div>
-
-      {call.isReceivingCall && !callAccepted && <Notification />}
     </Fragment>
   );
 }

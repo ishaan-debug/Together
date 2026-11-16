@@ -12,7 +12,7 @@ A lightweight, self-hosted alternative to Google Meet or Zoom, grown out of the 
 
 | Component | Technology | Purpose |
 |---|---|---|
-| Frontend | React, TypeScript, Next.js (static export) | Meeting UI; static export keeps the Android/Capacitor route open |
+| Frontend | React, TypeScript, Next.js (Node server) | Meeting UI; server routing gives clean meeting links (`/room/abc-defg-hij`) |
 | Signaling | Node.js, Socket.IO, TypeScript | Room events, SDP and ICE exchange |
 | Media server | mediasoup | SFU for multi-party video |
 | NAT traversal | STUN, coturn | Connectivity across networks |
@@ -35,6 +35,7 @@ mediasoup must run on a server with a public IP and open UDP ports, so the backe
 1. **PostgreSQL moved from Phase 3 to Phase 1.** Authentication needs somewhere to store users.
 2. **TURN moved from Phase 2 to Phase 1.** Without it, even 1:1 calls fail across mobile networks and strict NATs.
 3. **Phase 0 added.** Repo layout, Docker Compose, and CI are in place before feature work.
+4. **Next.js runs as a server, not a static export** (decided in 1.3). A static export can only serve rooms through `?id=` links or host rewrite rules, and `next dev` rejects unknown room codes. The backend is self-hosted anyway, so the web server runs next to signaling. An Android app (Capacitor) would load the live site rather than bundled pages; a calling app needs the network regardless.
 
 ## Repository layout
 
@@ -58,8 +59,8 @@ mediasoup must run on a server with a public IP and open UDP ports, so the backe
 
 - [x] **1.1 `useLocalMedia` hook.** Request the camera once; handle denied permission and non-HTTPS pages; stop tracks on leave. *Fixes audit #6, #8, #10, #13.*
 - [x] **1.2 Native `RTCPeerConnection` wrapper.** Replaces simple-peer, with proper error handling. *Fixes #9, #14 and drops simple-peer (#7 was fixed in 0.3).*
-- [ ] **1.3 Rooms and invite links.** `/room/[id]` instead of socket IDs; join and leave are safe to repeat. *Fixes #16, #18.*
-- [ ] **1.4 Call lifecycle events.** Decline, hang-up and "other person left" are sent only to the affected participant. *Fixes #11, #12.*
+- [x] **1.3 Rooms and invite links.** `/room/abc-defg-hij` instead of socket IDs; join and leave are safe to repeat; invalid codes return a 404. *Fixes #16, #17, #18.* The web app moved from static export to a Next.js server for these links (see change 4 above). Replacing the ringing flow with rooms also removed the global hang-up broadcast (#11) and the decline button (#12); leave events now go only to the room.
+- [ ] **1.4 Call lifecycle events.** Decline, hang-up and "other person left" are sent only to the affected participant. *Fixes #11, #12.* **Largely covered by 1.3; scope to be reviewed.**
 - [ ] **1.5 STUN/TURN configuration.** ICE servers come from config, with local coturn in development. *Fixes #15.*
 - [ ] **1.6 Device controls.** Mute, camera on/off, and choice of camera, microphone and speaker.
 - [ ] **1.7 Reconnection.** Rejoin after a socket drop, ICE restart on failure, recovery after a browser refresh.
@@ -103,7 +104,7 @@ mediasoup must run on a server with a public IP and open UDP ports, so the backe
 - [ ] **4.6 Browser end-to-end tests** with Playwright and fake camera/microphone devices.
 - [ ] **4.7 Load tests** with simulated participants; document the bottlenecks found.
 - [ ] **4.8 Graceful shutdown** that lets active sessions finish.
-- [ ] **4.9 Production deployment.** Docker images, HTTPS and secure WebSockets. The static host must serve Next.js's `.txt` route payloads as text; otherwise every page change is a full reload, which drops the call.
+- [ ] **4.9 Production deployment.** Docker images for the web server (`next start`) and signaling, HTTPS and secure WebSockets.
 - [ ] **4.10 Documentation.** Architecture decision records, architecture overview, README.
 
 ---
@@ -133,4 +134,4 @@ Referenced as *#n* above. Found during the initial review of the `master` branch
 | 17 | Deep links 404 on static hosts |
 | 18 | Calling an invalid code gives no feedback |
 
-Issues 1–5 are resolved by Phase 0 (the new backend, workspaces and the Next.js client). Issue 17 is handled by the room routing in 1.3 and the hosting setup in 4.9.
+Issues 1–5 are resolved by Phase 0 (the new backend, workspaces and the Next.js client). Issue 17 is fixed by running Next.js as a server (1.3). Issues 11 and 12 went away with the ringing flow in 1.3.

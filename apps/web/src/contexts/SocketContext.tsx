@@ -1,15 +1,24 @@
 "use client";
 
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { io, type Socket } from "socket.io-client";
-import type { ClientToServerEvents, ServerToClientEvents, SignalData, SocketId } from "@together/shared";
+import type {
+  ClientToServerEvents,
+  JoinError,
+  Participant,
+  RoomId,
+  ServerToClientEvents,
+  SignalData,
+  SocketId,
+} from "@together/shared";
 
 import { useLocalMedia, type LocalMedia } from "@/hooks/useLocalMedia";
-import { createPeer, isSignalData, type Peer } from "@/lib/peer";
+import { createPeer, type Peer } from "@/lib/peer";
 
 type SignalingSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
 const SIGNALING_URL = process.env.NEXT_PUBLIC_SIGNALING_URL ?? "http://localhost:5000";
+const JOIN_TIMEOUT_MS = 10000;
 
 // One connection per tab, created on first use in the browser (never during static rendering).
 let socket: SignalingSocket | null = null;
@@ -18,32 +27,31 @@ function getSocket() {
   return socket;
 }
 
-export type CallState = {
-  isReceivingCall: boolean;
-  from?: SocketId;
-  name?: string;
-  signal?: SignalData;
-};
+export type RoomState =
+  | { status: "idle" }
+  | { status: "joining"; id: RoomId }
+  | { status: "joined"; id: RoomId }
+  /** "offline": the server did not answer in time. */
+  | { status: "error"; id: RoomId; error: JoinError | "offline" };
 
 type SocketContextValue = {
-  me: string;
-  call: CallState;
-  callAccepted: boolean;
-  callEnded: boolean;
   /** This device's camera and microphone, with its status and any error to show. */
   media: LocalMedia;
   /** Shorthand for media.stream; null until the camera is ready. */
   stream: MediaStream | null;
-  /** The other participant's media; the call page attaches it to its <video> once that mounts. */
+  room: RoomState;
+  /** The other person in the room, once they have joined. */
+  remote: Participant | null;
+  /** The other person's media; the room page attaches it to its <video> once that mounts. */
   remoteStream: MediaStream | null;
-  /** Why the call failed, if it did; the call page shows it with a way out. */
+  /** Why the call failed, if it did; the room page shows it with a way out. */
   callError: string | null;
-  name: string;
-  setName: (name: string) => void;
-  setCall: (call: CallState) => void;
-  callUser: (id: SocketId) => void;
+  /** Join a room and call whoever is already there. Needs the camera to be ready. Safe to repeat. */
+  joinRoom: (id: RoomId) => void;
+  /** Leave the room and close the call, keeping the camera on. Safe to repeat. */
+  leaveRoom: () => void;
+  /** Hang up: leave the room, turn the camera off and go back to the start page. */
   leaveCall: () => void;
-  answerCall: () => void;
 };
 
 const SocketContext = createContext<SocketContextValue | null>(null);
@@ -57,111 +65,130 @@ export function useSocketContext() {
 export function SocketContextProvider({ children }: { children: ReactNode }) {
   const media = useLocalMedia();
   const stream = media.stream;
+  const [room, setRoom] = useState<RoomState>({ status: "idle" });
+  const [remote, setRemote] = useState<Participant | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
-  const [me, setMe] = useState("loading...");
-  const [call, setCall] = useState<CallState>({ isReceivingCall: false });
-  const [callAccepted, setCallAccepted] = useState(false);
-  const [callEnded, setCallEnded] = useState(false);
-  const [name, setName] = useState("Ishaan");
   const [callError, setCallError] = useState<string | null>(null);
+  // No way to set a name yet; the server and the other person see "Guest".
+  const name = "Guest";
 
-  const connectionRef = useRef<Peer | null>(null);
+  // Socket handlers are registered once, so they read the latest values through refs.
+  const streamRef = useRef(stream);
+  useEffect(() => {
+    streamRef.current = stream;
+  }, [stream]);
+  /** The room we are in, set once the server confirms the join. */
+  const roomRef = useRef<RoomId | null>(null);
+  /** Increases on every join and leave, so a late reply to an earlier join is ignored. */
+  const joinAttemptRef = useRef(0);
+  /** The call in progress and who it is with; signals from anyone else are ignored. */
+  const connectionRef = useRef<{ remoteId: SocketId; peer: Peer } | null>(null);
+
+  const closeConnection = useCallback(() => {
+    connectionRef.current?.peer.destroy();
+    connectionRef.current = null;
+    setRemoteStream(null);
+    setCallError(null);
+  }, []);
+
+  // Starts a call with one person, replacing any previous one.
+  const startPeer = useCallback(
+    (remoteId: SocketId, initiator: boolean, mediaStream: MediaStream) => {
+      closeConnection();
+      const isCurrent = () => connectionRef.current?.peer === peer;
+      const peer = createPeer({
+        initiator,
+        stream: mediaStream,
+        onSignal: (data: SignalData) => getSocket().emit("signal", { to: remoteId, data }),
+        onStream: (s) => {
+          if (isCurrent()) setRemoteStream(s);
+        },
+        onError: (error) => {
+          console.error("Call failed:", error, error.cause ?? "");
+          if (isCurrent()) setCallError(error.message);
+        },
+      });
+      connectionRef.current = { remoteId, peer };
+      return peer;
+    },
+    [closeConnection],
+  );
 
   useEffect(() => {
     const s = getSocket();
-    const onMe = (id: SocketId) => setMe(id);
-    const onAny = (event: string, ...args: unknown[]) => console.log(event, args);
-    const onCallUser = ({ from, name: callerName, signal }: { from: SocketId; name: string; signal: SignalData }) => {
-      console.log(from);
-      setCall({ isReceivingCall: true, from, name: callerName, signal });
+    const onPeerJoined = (participant: Participant) => {
+      // They send the offer; we answer it in onSignal.
+      if (roomRef.current) setRemote(participant);
     };
-    // Registered once for the whole session; the answer goes to whichever call is in progress.
-    const onCallAccepted = (signal: SignalData) => {
-      const peer = connectionRef.current;
-      if (!peer) return;
-      setCallAccepted(true);
-      peer.signal(signal);
+    const onPeerLeft = ({ id }: { id: SocketId }) => {
+      if (connectionRef.current?.remoteId === id) closeConnection();
+      setRemote((current) => (current?.id === id ? null : current));
+    };
+    const onSignal = ({ from, data }: { from: SocketId; data: SignalData }) => {
+      if (!roomRef.current) return;
+      if (data.type === "offer") {
+        const mediaStream = streamRef.current;
+        if (!mediaStream) return;
+        // A new offer from someone, e.g. after they refreshed the page, starts a fresh call.
+        startPeer(from, false, mediaStream).signal(data);
+        setRemote((current) => (current?.id === from ? current : { id: from, name: "Guest" }));
+      } else if (connectionRef.current?.remoteId === from) {
+        connectionRef.current.peer.signal(data);
+      }
     };
 
-    s.on("me", onMe);
-    s.onAny(onAny);
-    s.on("callUser", onCallUser);
-    s.on("callAccepted", onCallAccepted);
+    s.on("peerJoined", onPeerJoined);
+    s.on("peerLeft", onPeerLeft);
+    s.on("signal", onSignal);
     return () => {
-      s.off("me", onMe);
-      s.offAny(onAny);
-      s.off("callUser", onCallUser);
-      s.off("callAccepted", onCallAccepted);
+      s.off("peerJoined", onPeerJoined);
+      s.off("peerLeft", onPeerLeft);
+      s.off("signal", onSignal);
     };
-  }, []);
+  }, [closeConnection, startPeer]);
 
-  // Starts a connection for a new call, replacing any previous one.
-  const startPeer = (initiator: boolean, mediaStream: MediaStream, onSignal: (signal: SignalData) => void) => {
-    connectionRef.current?.destroy();
-    setCallError(null);
-    const peer = createPeer({
-      initiator,
-      stream: mediaStream,
-      onSignal,
-      onStream: setRemoteStream,
-      onError: (error) => {
-        console.error("Call failed:", error, error.cause ?? "");
-        // Ignore errors from a connection that has already been replaced.
-        if (connectionRef.current === peer) setCallError(error.message);
-      },
-    });
-    connectionRef.current = peer;
-    return peer;
-  };
+  const joinRoom = useCallback(
+    (id: RoomId) => {
+      const attempt = ++joinAttemptRef.current;
+      setRoom({ status: "joining", id });
+      getSocket()
+        .timeout(JOIN_TIMEOUT_MS)
+        .emit("joinRoom", { roomId: id, name }, (err, result) => {
+          if (attempt !== joinAttemptRef.current) return;
+          if (err) return setRoom({ status: "error", id, error: "offline" });
+          if (!result.ok) return setRoom({ status: "error", id, error: result.error });
+          roomRef.current = id;
+          setRoom({ status: "joined", id });
+          // Whoever joins second makes the offer.
+          const [other] = result.peers;
+          const mediaStream = streamRef.current;
+          if (other && mediaStream) {
+            setRemote(other);
+            startPeer(other.id, true, mediaStream);
+          }
+        });
+    },
+    [startPeer],
+  );
 
-  // Calls need the camera: without it the other side would get a one-way call.
-  const answerCall = () => {
-    if (!stream) return;
-    const from = call.from;
-    if (!from || !isSignalData(call.signal)) {
-      setCallError("This call can no longer be answered.");
-      return;
-    }
-    setCallAccepted(true);
-    const peer = startPeer(false, stream, (signal) => getSocket().emit("answerCall", { signal, to: from }));
-    peer.signal(call.signal);
-  };
-
-  const callUser = (id: SocketId) => {
-    if (!stream) return;
-    startPeer(true, stream, (signal) => {
-      console.log("Calling: " + id);
-      getSocket().emit("callUser", { userToCall: id, signalData: signal, from: me, name });
-    });
-  };
+  const leaveRoom = useCallback(() => {
+    joinAttemptRef.current++;
+    roomRef.current = null;
+    closeConnection();
+    getSocket().emit("leaveRoom");
+    setRemote(null);
+    setRoom({ status: "idle" });
+  }, [closeConnection]);
 
   const leaveCall = () => {
-    setCallEnded(true);
-    // There may be no connection yet, e.g. when hanging up before the other side answers.
-    connectionRef.current?.destroy();
-    connectionRef.current = null;
+    leaveRoom();
     media.stop();
     window.location.replace("/");
   };
 
   return (
     <SocketContext.Provider
-      value={{
-        me,
-        call,
-        callAccepted,
-        callEnded,
-        media,
-        stream,
-        remoteStream,
-        callError,
-        name,
-        setName,
-        setCall,
-        callUser,
-        leaveCall,
-        answerCall,
-      }}
+      value={{ media, stream, room, remote, remoteStream, callError, joinRoom, leaveRoom, leaveCall }}
     >
       {children}
     </SocketContext.Provider>

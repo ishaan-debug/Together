@@ -1,44 +1,58 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { PhoneOutgoing } from "@phosphor-icons/react";
+import { SignIn } from "@phosphor-icons/react";
+import { parseRoomInput } from "@together/shared";
 
-import { useSocketContext } from "@/contexts/SocketContext";
 import classes from "@/styles/components/joinMeeting.module.scss";
 
+/** Joins a meeting from a code or a pasted invite link, and says so when neither is valid. */
 const JoinMeeting = () => {
-  const { callUser, media } = useSocketContext();
   const router = useRouter();
-  const idRef = useRef<HTMLInputElement>(null);
-  const [idToCall, setIdToCall] = useState("");
+  const [input, setInput] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const join = (e: FormEvent) => {
+    e.preventDefault();
+    const roomId = parseRoomInput(input);
+    if (!roomId) {
+      setError(
+        input.trim() ? "That isn't a meeting code. Codes look like abc-defg-hij." : "Enter a meeting code or link.",
+      );
+      return;
+    }
+    router.push(`/room/${roomId}`);
+  };
+
   return (
-    <div className={classes.joinMeeting}>
-      <h2>Call</h2>
+    <form className={classes.joinMeeting} onSubmit={join} noValidate>
+      <h2>Join</h2>
+      <label htmlFor="meeting-code" className={classes.label}>
+        Meeting code or link
+      </label>
       <input
-        placeholder="Enter code here"
+        id="meeting-code"
+        placeholder="abc-defg-hij"
         type="text"
-        id="ID to call"
-        ref={idRef}
-        value={idToCall}
-        onChange={(e) => setIdToCall(e.target.value)}
-        required
-        autoComplete="Off"
-      />
-      <button
-        disabled={media.status !== "ready"}
-        title={media.status === "requesting" ? "Waiting for your camera" : undefined}
-        onClick={() => {
-          if (idRef.current?.value) {
-            callUser(idToCall);
-            router.push("/video");
-          }
+        value={input}
+        onChange={(e) => {
+          setInput(e.target.value);
+          setError(null);
         }}
-      >
-        <span> Call </span>
-        <PhoneOutgoing weight="bold" />
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? "meeting-code-error" : undefined}
+        autoComplete="off"
+        spellCheck={false}
+      />
+      <p id="meeting-code-error" className={classes.error} role="alert">
+        {error}
+      </p>
+      <button type="submit">
+        <span>Join</span>
+        <SignIn weight="bold" />
       </button>
-    </div>
+    </form>
   );
 };
 

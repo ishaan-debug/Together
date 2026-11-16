@@ -1,0 +1,17 @@
+@use "../abstracts/mixins";
+
+.newMeeting {
+  color: black;
+  width: 50%;
+  padding: 0 20px;
+  text-align: center;
+  @include mixins.center;
+  flex-direction: column;
+}
+
+@media (max-width: 1200px) {
+  .newMeeting {
+    width: 100%;
+    height: 50%;
+  }
+}

@@ -4,7 +4,7 @@
 // candidates and then sends one complete offer or answer. That keeps the server to a
 // single message each way, which is all the current signalling events support.
 
-import type { SignalData } from "@together/shared";
+import { isSignalData, type SignalData } from "@together/shared";
 
 // Until step 1.5 moves this into config: a public STUN server so calls work across networks
 // that do not need a relay.
@@ -36,13 +36,6 @@ export type Peer = {
   /** Close the connection. Safe to call more than once; no callbacks run afterwards. */
   destroy: () => void;
 };
-
-/** Checks a message from the server before it reaches the browser's WebRTC code. */
-export function isSignalData(data: unknown): data is SignalData {
-  if (typeof data !== "object" || data === null) return false;
-  const { type, sdp } = data as Record<string, unknown>;
-  return (type === "offer" || type === "answer") && typeof sdp === "string" && sdp.length > 0;
-}
 
 export function createPeer({ initiator, stream, iceServers, onSignal, onStream, onError }: PeerOptions): Peer {
   const pc = new RTCPeerConnection({ iceServers: iceServers ?? DEFAULT_ICE_SERVERS });

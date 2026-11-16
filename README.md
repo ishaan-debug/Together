@@ -9,18 +9,19 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for the plan of action and progress.
 | Path | What it is |
 |---|---|
 | `apps/signaling` | Node + Socket.IO signaling server |
-| `apps/web` | Next.js client, exported as static HTML to `apps/web/out` |
-| `packages/shared` | TypeScript types shared by client and server, e.g. the Socket.IO event contract |
+| `apps/web` | Next.js client, run as a Node server (`next start`) so meeting links like `/room/abc-defg-hij` need no host rewrite rules |
+| `packages/shared` | Code shared by client and server: the Socket.IO event contract and meeting-code helpers. Node runs it as TypeScript directly, so it has no build step |
 
 ## Setup
 
-Requires Node 20+. From the repo root:
+Requires Node 22.18+ (for running TypeScript without a build step; CI uses Node 24). From the repo root:
 
 ```sh
 npm install              # installs every workspace
 npm run dev:signaling    # signaling server on :5000, reloads on change
 npm run dev:web          # web app on http://localhost:3000
 npm run build            # compiles all workspaces
+npm run start -w apps/web  # serves the built web app on http://localhost:3000
 npm run typecheck        # type-checks all TypeScript workspaces
 npm run lint             # ESLint over the whole repo
 npm run format           # Prettier; format:check only reports
@@ -51,4 +52,4 @@ npm run services:down    # stop them (data is kept in Docker volumes)
 The defaults are for local development only; override them in a root `.env` (see `.env.example`).
 To test calls from a phone on the same Wi-Fi, set `TURN_EXTERNAL_IP` to this machine's LAN address.
 
-To try a call, run both servers and open the app in two browser windows: copy the code from one into the other and press Call.
+To try a call, run both servers and open the app in two browser windows. In one, press **New meeting** and copy the invite link (like `http://localhost:3000/room/abc-defg-hij`); in the other, paste the link (or just the code, like `abc-defg-hij`) into **Join**. Calls are one-to-one for now, so a third person sees that the meeting is full.

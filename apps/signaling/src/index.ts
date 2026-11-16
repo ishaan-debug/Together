@@ -5,6 +5,7 @@ import { Server } from "socket.io";
 import type { ClientToServerEvents, ServerToClientEvents } from "@together/shared";
 
 import { config } from "./config.js";
+import { registerRoomHandlers, type SocketData } from "./rooms.js";
 
 const app = express();
 app.use(cors({ origin: config.corsOrigin }));
@@ -19,25 +20,12 @@ app.get("/health", (_req, res) => {
 
 const server = createServer(app);
 
-const io = new Server<ClientToServerEvents, ServerToClientEvents>(server, {
+const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(server, {
   cors: { origin: config.corsOrigin, methods: ["GET", "POST"] },
 });
 
 io.on("connection", (socket) => {
-  socket.emit("me", socket.id);
-
-  // Known issue (roadmap 1.4): this notifies every connected user, not just the call partner.
-  socket.on("disconnect", () => {
-    socket.broadcast.emit("callEnded");
-  });
-
-  socket.on("callUser", ({ userToCall, signalData, from, name }) => {
-    io.to(userToCall).emit("callUser", { signal: signalData, from, name });
-  });
-
-  socket.on("answerCall", ({ to, signal }) => {
-    io.to(to).emit("callAccepted", signal);
-  });
+  registerRoomHandlers(io, socket);
 });
 
 server.listen(config.port, () => {

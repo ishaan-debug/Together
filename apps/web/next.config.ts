@@ -1,9 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // Static HTML in out/, so the app can be served from any host or wrapped for Android.
-  output: "export",
-  trailingSlash: true,
+  // Runs as a Node server (`next start`), so routes like /room/abc-defg-hij work without host rewrite rules.
   // The shared package ships TypeScript source.
   transpilePackages: ["@together/shared"],
 };
