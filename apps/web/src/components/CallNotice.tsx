@@ -7,14 +7,14 @@ import classes from "@/styles/components/mediaNotice.module.scss";
 
 /** Tells the user the call failed, with a way back to the start page. Renders nothing otherwise. */
 const CallNotice = () => {
-  const { callError, leaveCall } = useSocketContext();
+  const { callError, hangUp } = useSocketContext();
   if (!callError) return null;
 
   return (
     <div className={classes.notice} role="alert">
       <WarningCircle weight="bold" className={classes.icon} aria-hidden />
       <span>The call ended: {callError}</span>
-      <button className="btn-white" onClick={leaveCall}>
+      <button className="btn-white" onClick={hangUp}>
         <span>Leave</span>
         <PhoneDisconnect weight="bold" />
       </button>

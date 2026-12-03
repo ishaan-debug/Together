@@ -5,7 +5,18 @@ import { Server } from "socket.io";
 import type { ClientToServerEvents, ServerToClientEvents } from "@together/shared";
 
 import { config } from "./config.js";
+import { checkDatabase, databaseIsUp, DatabaseNotReadyError, describeUrl, pool } from "./db/index.js";
 import { registerRoomHandlers, type SocketData } from "./rooms.js";
+
+// Refuse to start without a usable database, with a message that says what to do.
+try {
+  await checkDatabase();
+} catch (error) {
+  if (!(error instanceof DatabaseNotReadyError)) throw error;
+  console.error(error.message);
+  await pool.end();
+  process.exit(1);
+}
 
 const app = express();
 app.use(cors({ origin: config.corsOrigin }));
@@ -14,8 +25,14 @@ app.get("/", (_req, res) => {
   res.send("Running");
 });
 
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok", uptime: process.uptime() });
+// 503 while the database is unreachable, so a load balancer or orchestrator can tell.
+app.get("/health", async (_req, res) => {
+  const database = (await databaseIsUp()) ? "ok" : "down";
+  res.status(database === "ok" ? 200 : 503).json({
+    status: database === "ok" ? "ok" : "degraded",
+    database,
+    uptime: process.uptime(),
+  });
 });
 
 const server = createServer(app);
@@ -30,4 +47,7 @@ io.on("connection", (socket) => {
 
 server.listen(config.port, () => {
   console.log(`Signaling server listening on port ${config.port}`);
+  console.log(`Database: ${describeUrl(config.databaseUrl)}`);
+  const { stunUrls, turnUrls, transportPolicy } = config.ice;
+  console.log(`ICE: ${stunUrls.length} STUN, ${turnUrls.length} TURN URL(s), policy "${transportPolicy}"`);
 });

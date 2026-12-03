@@ -7,3 +7,4 @@ apps/web/next-env.d.ts
 
 # Hand-formatted prose and tables
 **/*.md
+apps/signaling/drizzle/

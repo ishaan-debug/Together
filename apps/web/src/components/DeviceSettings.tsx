@@ -1,0 +1,70 @@
+"use client";
+
+import { useEffect, useId } from "react";
+import { X } from "@phosphor-icons/react";
+
+import { useSocketContext } from "@/contexts/SocketContext";
+import type { DeviceKind } from "@/hooks/useLocalMedia";
+import classes from "@/styles/components/deviceSettings.module.scss";
+
+const LABELS: Record<DeviceKind, { title: string; fallback: string }> = {
+  videoinput: { title: "Camera", fallback: "Camera" },
+  audioinput: { title: "Microphone", fallback: "Microphone" },
+  audiooutput: { title: "Speaker", fallback: "Speaker" },
+};
+
+/** Choose the camera, microphone and (where the browser allows it) speaker used in the call. */
+const DeviceSettings = ({ onClose }: { onClose: () => void }) => {
+  const { media, stream } = useSocketContext();
+  const { devices, selected, selectDevice, canChooseSpeaker } = media;
+  const id = useId();
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  // For cameras and microphones, show the device actually in use, which is the default until one is chosen.
+  const inUse = (kind: "videoinput" | "audioinput") => {
+    const track = stream?.getTracks().find((t) => t.kind === (kind === "videoinput" ? "video" : "audio"));
+    return track?.getSettings().deviceId ?? selected[kind];
+  };
+
+  const field = (kind: DeviceKind) => {
+    const list = devices[kind].filter((d) => kind !== "audiooutput" || d.deviceId !== "default");
+    const value = kind === "audiooutput" ? selected.audiooutput : inUse(kind);
+    return (
+      <div className={classes.field} key={kind}>
+        <label htmlFor={`${id}-${kind}`}>{LABELS[kind].title}</label>
+        <select id={`${id}-${kind}`} value={value} onChange={(e) => selectDevice(kind, e.target.value)}>
+          {kind === "audiooutput" && <option value="">System default</option>}
+          {list.length === 0 && kind !== "audiooutput" && (
+            <option value={value}>No {LABELS[kind].fallback.toLowerCase()} found</option>
+          )}
+          {list.map((d, i) => (
+            <option key={d.deviceId} value={d.deviceId}>
+              {d.label || `${LABELS[kind].fallback} ${i + 1}`}
+            </option>
+          ))}
+        </select>
+      </div>
+    );
+  };
+
+  return (
+    <div id="device-settings" className={classes.panel} role="dialog" aria-label="Device settings">
+      <div className={classes.header}>
+        <h2>Settings</h2>
+        <button className={classes.close} aria-label="Close settings" onClick={onClose}>
+          <X weight="bold" />
+        </button>
+      </div>
+      {field("videoinput")}
+      {field("audioinput")}
+      {canChooseSpeaker && field("audiooutput")}
+    </div>
+  );
+};
+
+export default DeviceSettings;

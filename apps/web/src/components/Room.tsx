@@ -3,7 +3,15 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { motion } from "motion/react";
-import { ArrowClockwise, Check, CopySimple, House } from "@phosphor-icons/react";
+import {
+  ArrowClockwise,
+  Check,
+  CopySimple,
+  House,
+  MicrophoneSlash,
+  SignIn,
+  VideoCameraSlash,
+} from "@phosphor-icons/react";
 import type { RoomId } from "@together/shared";
 
 import CallNotice from "./CallNotice";
@@ -15,34 +23,66 @@ import grid from "@/styles/layout/grid.module.scss";
 
 /** The meeting page: joins the room once the camera is on and shows the call, or why there is none yet. */
 const Room = ({ roomId }: { roomId: RoomId }) => {
-  const { media, joinRoom, leaveRoom } = useSocketContext();
-  const cameraReady = media.status === "ready";
+  const { media, endedRoom, joinRoom, leaveRoom, clearEnded } = useSocketContext();
+  const { status: mediaStatus, retry: startCamera } = media;
+  const ended = endedRoom === roomId;
+  const cameraReady = mediaStatus === "ready";
+
+  // Hanging up turns the camera off; entering a meeting again turns it back on.
+  useEffect(() => {
+    if (mediaStatus === "stopped" && !ended) startCamera();
+  }, [mediaStatus, ended, startCamera]);
+
+  // Forget the hang-up when this page closes, so opening the same link later joins again.
+  useEffect(() => clearEnded, [roomId, clearEnded]);
 
   // Join once the camera is on; leave when this page closes. Both are safe to repeat.
   useEffect(() => {
-    if (!cameraReady) return;
+    if (!cameraReady || ended) return;
     joinRoom(roomId);
     return leaveRoom;
-  }, [roomId, cameraReady, joinRoom, leaveRoom]);
+  }, [roomId, cameraReady, ended, joinRoom, leaveRoom]);
 
+  return <div className={grid.gridContainer}>{ended ? <Ended /> : <Call roomId={roomId} />}</div>;
+};
+
+/** Shown after you hang up, like the "You left the meeting" screen in other meeting apps. */
+const Ended = () => {
+  const { clearEnded: rejoin } = useSocketContext();
   return (
-    <div className={grid.gridContainer}>
-      <Call roomId={roomId} />
+    <div className={classes.userVideo}>
+      <Status title="You left the meeting">
+        <button className="btn-white" onClick={rejoin}>
+          <span>Rejoin</span>
+          <SignIn weight="bold" />
+        </button>
+        <HomeLink />
+      </Status>
     </div>
   );
 };
 
+const LEFT_MESSAGES = {
+  left: "The other person left",
+  disconnected: "The other person lost their connection",
+} as const;
+
 const Call = ({ roomId }: { roomId: RoomId }) => {
   const constraintsRef = useRef<HTMLDivElement>(null);
-  const { media, stream, room, remote, remoteStream, callError, joinRoom } = useSocketContext();
+  const { media, stream, room, serverOnline, remote, remoteStream, remoteLeft, callState, callError, joinRoom } =
+    useSocketContext();
   const joined = room.status === "joined";
 
+  const speaker = media.canChooseSpeaker ? media.selected.audiooutput : null;
   // Streams can arrive before this page renders its <video> elements; attach each once both exist.
   const showRemote = useCallback(
     (video: HTMLVideoElement | null) => {
-      if (video && remoteStream) video.srcObject = remoteStream;
+      if (!video || !remoteStream) return;
+      video.srcObject = remoteStream;
+      // "" is the system default. A speaker that has since been unplugged falls back to the default.
+      if (speaker !== null) video.setSinkId(speaker).catch(() => video.setSinkId("").catch(() => {}));
     },
-    [remoteStream],
+    [remoteStream, speaker],
   );
   // The same stream the call sends, so the preview always shows what the other side sees.
   const showSelf = useCallback(
@@ -80,6 +120,13 @@ const Call = ({ roomId }: { roomId: RoomId }) => {
       </Status>
     );
   else if (!joined) status = <Status title="Joining…" />;
+  else if (!remote && remoteLeft)
+    status = (
+      <Status title={LEFT_MESSAGES[remoteLeft]}>
+        <p>Wait here for them to come back, or invite someone else.</p>
+        <InviteLink roomId={roomId} />
+      </Status>
+    );
   else if (!remote)
     status = (
       <Status title="Waiting for someone to join">
@@ -92,11 +139,32 @@ const Call = ({ roomId }: { roomId: RoomId }) => {
     <>
       <MediaNotice />
       <CallNotice />
+      {joined && !callError && (!serverOnline || callState === "reconnecting") && (
+        <div className={classes.banner} role="status">
+          <span className={classes.spinner} aria-hidden />
+          {/* The call goes directly between browsers, so it keeps running while the server is away. */}
+          {!serverOnline
+            ? "Lost the connection to the server. Reconnecting…"
+            : "Connection to the other person lost. Reconnecting…"}
+        </div>
+      )}
       <motion.div className={classes.userVideo} ref={constraintsRef}>
         {remoteStream && !callError ? <video playsInline ref={showRemote} autoPlay /> : status}
       </motion.div>
       <motion.div className={classes.myVideo} animate={{ x: -10, y: -10 }} drag={true} dragConstraints={constraintsRef}>
         {stream && <video playsInline muted ref={showSelf} autoPlay />}
+        {stream && !media.videoEnabled && (
+          <div className={classes.cameraOff}>
+            <VideoCameraSlash weight="bold" aria-hidden />
+            <span>Camera off</span>
+          </div>
+        )}
+        {stream && !media.audioEnabled && (
+          <span className={classes.mutedBadge} title="You are muted">
+            <MicrophoneSlash weight="bold" aria-hidden />
+            <span className={classes.visuallyHidden}>Muted</span>
+          </span>
+        )}
       </motion.div>
 
       {joined && <VideoController constraintsRef={constraintsRef} />}

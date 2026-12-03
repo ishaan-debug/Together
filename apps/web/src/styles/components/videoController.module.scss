@@ -2,7 +2,7 @@
 
 .controller {
   // layout
-  grid-column: 6/8;
+  grid-column: 5/9;
   grid-row: 10/11;
 
   align-self: center;
@@ -17,9 +17,23 @@
 
   // child layout
   @include mixins.center;
+  gap: 16px;
 
   button {
     margin: 0;
+    padding: 10px 14px;
+    font-size: 1.2em;
+  }
+
+  // Microphone or camera turned off.
+  .off {
+    background-color: #d33;
+    color: white;
+  }
+
+  .hangUp {
+    border-color: #d33;
+    box-shadow: 5px 5px #d33;
   }
 }
 
@@ -32,6 +46,6 @@
 
 @media (max-width: 1200px) {
   .controller {
-    grid-column: 1/6;
+    grid-column: 1/10;
   }
 }

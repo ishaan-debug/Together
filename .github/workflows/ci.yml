@@ -28,3 +28,45 @@ jobs:
       - run: npm run build
       - name: Validate compose.yaml
         run: docker compose config --quiet
+
+  database:
+    name: Database migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: together
+          POSTGRES_PASSWORD: together-ci
+          POSTGRES_DB: together
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U together -d together"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://together:together-ci@localhost:5432/together
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Migrations are consistent
+        run: npm run db:check -w @together/signaling
+      - name: Committed migrations match the schema
+        run: |
+          npm run db:generate -w @together/signaling
+          if [ -n "$(git status --porcelain apps/signaling/drizzle)" ]; then
+            echo "::error::apps/signaling/src/db/schema.ts changed without a migration. Run: npm run db:generate -- --name <what changed>"
+            git status --porcelain apps/signaling/drizzle
+            exit 1
+          fi
+      - name: Apply every migration to an empty database
+        run: npm run db:migrate
+      - name: Applying them again changes nothing
+        run: npm run db:migrate | tee out.txt && grep -q "up to date" out.txt

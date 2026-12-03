@@ -12,6 +12,8 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "services:up": "docker compose up -d --wait",
     "services:down": "docker compose down",
+    "db:generate": "npm run db:generate -w @together/signaling --",
+    "db:migrate": "npm run db:migrate -w @together/signaling",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

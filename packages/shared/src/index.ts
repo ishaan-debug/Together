@@ -51,6 +51,11 @@ export function parseRoomInput(input: string): RoomId | null {
   return null;
 }
 
+/** A call's session name: short, so it cannot be used to push large messages through the server. */
+export function isSessionId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 64;
+}
+
 /** Checks an offer or answer that came over the network before anything uses it. */
 export function isSignalData(data: unknown): data is SignalData {
   if (typeof data !== "object" || data === null) return false;
