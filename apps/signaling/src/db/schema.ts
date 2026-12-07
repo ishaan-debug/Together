@@ -55,6 +55,38 @@ export const meetings = pgTable(
   ],
 );
 
+/**
+ * Sign-in sessions. Each refresh token is used once: refreshing marks it used and issues the next
+ * one in the same family (one family per sign-in). If a used token is presented again, someone has a
+ * copy of it, so the whole family is revoked and that sign-in ends everywhere.
+ *
+ * Only a SHA-256 hash of the token is stored, so a leaked database copy cannot be used to sign in.
+ */
+export const refreshTokens = pgTable(
+  "refresh_tokens",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    /** Shared by every token descended from one sign-in. */
+    familyId: uuid("family_id").notNull(),
+    tokenHash: text("token_hash").notNull().unique("refresh_tokens_token_hash_key"),
+    createdAt: createdAt(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    /** Set when this token was exchanged for the next one. */
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    /** Set on sign-out, or when reuse was detected. */
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("refresh_tokens_family_idx").on(t.familyId),
+    index("refresh_tokens_user_idx").on(t.userId),
+    // For deleting expired tokens.
+    index("refresh_tokens_expires_idx").on(t.expiresAt),
+  ],
+);
+
 export type User = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;
 export type Meeting = typeof meetings.$inferSelect;

@@ -1,11 +1,16 @@
 import { createServer } from "node:http";
+import cookieParser from "cookie-parser";
 import cors from "cors";
 import express from "express";
 import { Server } from "socket.io";
 import type { ClientToServerEvents, ServerToClientEvents } from "@together/shared";
 
+import { authRouter } from "./auth/routes.js";
+import { deleteExpiredSessions } from "./auth/sessions.js";
 import { config } from "./config.js";
 import { checkDatabase, databaseIsUp, DatabaseNotReadyError, describeUrl, pool } from "./db/index.js";
+import { apiErrorHandler } from "./http.js";
+import { meetingsRouter } from "./meetings/routes.js";
 import { registerRoomHandlers, type SocketData } from "./rooms.js";
 
 // Refuse to start without a usable database, with a message that says what to do.
@@ -19,7 +24,13 @@ try {
 }
 
 const app = express();
-app.use(cors({ origin: config.corsOrigin }));
+app.disable("x-powered-by");
+if (config.trustProxy > 0) app.set("trust proxy", config.trustProxy);
+// Credentials (the sign-in cookie) are allowed only for the configured origins. "*" (development
+// only; refused in production) reflects the caller's origin, since browsers reject "*" with cookies.
+const corsOptions = { origin: config.corsOrigin === "*" ? true : config.corsOrigin, credentials: true };
+app.use(cors(corsOptions));
+app.use(cookieParser());
 
 app.get("/", (_req, res) => {
   res.send("Running");
@@ -35,10 +46,20 @@ app.get("/health", async (_req, res) => {
   });
 });
 
+app.use("/auth", authRouter());
+app.use("/meetings", meetingsRouter());
+app.use(apiErrorHandler);
+
+// Remove sign-ins that can no longer be used, at startup and then every hour.
+const cleanUp = () =>
+  deleteExpiredSessions().catch((error: unknown) => console.error("Removing expired sign-ins failed:", error));
+void cleanUp();
+setInterval(cleanUp, 60 * 60 * 1000).unref();
+
 const server = createServer(app);
 
 const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(server, {
-  cors: { origin: config.corsOrigin, methods: ["GET", "POST"] },
+  cors: { ...corsOptions, methods: ["GET", "POST"] },
 });
 
 io.on("connection", (socket) => {

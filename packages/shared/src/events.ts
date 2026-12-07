@@ -14,10 +14,27 @@ export type ParticipantId = string;
  */
 export type SignalData = { type: "offer" | "answer"; sdp: string };
 
-/** Someone in the same room. */
-export type Participant = { id: ParticipantId; name: string };
+/** Whether someone's microphone and camera are on. Sent by their browser; shown to everyone else. */
+export type MediaState = { audio: boolean; video: boolean };
 
-export type JoinError = "invalid-room" | "room-full";
+/**
+ * Someone in a room, as the server sees them. The name comes from their join token: the account's
+ * name when signed in, otherwise "Guest".
+ */
+export type Participant = {
+  id: ParticipantId;
+  name: string;
+  /** True when they joined without an account. */
+  guest: boolean;
+  /** "reconnecting" while their connection to the server is down and their place is kept for them. */
+  connection: "connected" | "reconnecting";
+} & MediaState;
+
+/**
+ * "invalid-room": not a meeting code. "room-full": no place left. "invalid-token": the join token is
+ * missing, forged, expired, or for another room; get a new one from POST /meetings/:code/join.
+ */
+export type JoinError = "invalid-room" | "room-full" | "invalid-token";
 
 /** "left": they hung up or closed the meeting page. "disconnected": their connection to the server dropped. */
 export type LeaveReason = "left" | "disconnected";
@@ -36,12 +53,14 @@ export type RtcConfig = {
 };
 
 /**
- * The server's reply to joinRoom. On success, `peers` lists everyone already in the room, `rtc`
- * says how to connect to them, and `resume` is a private token: sending it with the next joinRoom
- * after a lost connection keeps your place and identity in the room.
+ * The server's reply to joinRoom. On success, `self` is you as the others see you, `peers` lists
+ * everyone else in the room (including anyone whose place is kept while they reconnect), `rtc` says
+ * how to connect to them, and `resume` is a private token: sending it with the next joinRoom after a
+ * lost connection keeps your place and identity in the room.
  */
 export type JoinResult =
-  { ok: true; peers: Participant[]; rtc: RtcConfig; resume: string } | { ok: false; error: JoinError };
+  | { ok: true; self: Participant; peers: Participant[]; rtc: RtcConfig; resume: string }
+  | { ok: false; error: JoinError };
 
 /**
  * One offer or answer for one call. `session` names the call: a new session is a new connection,
@@ -52,20 +71,29 @@ export type SignalMessage = { data: SignalData; session: string };
 export interface ServerToClientEvents {
   /** Someone joined your room. They will send you an offer. */
   peerJoined: (participant: Participant) => void;
-  /** Someone left your room, or lost their connection. */
+  /** Someone left your room, or lost their connection for longer than the grace period. */
   peerLeft: (payload: { id: ParticipantId; reason: LeaveReason }) => void;
+  /** Someone in your room changed: they muted, turned their camera off, or started or stopped reconnecting. */
+  participantUpdated: (participant: Participant) => void;
   /** An offer or answer from someone in your room. */
   signal: (payload: SignalMessage & { from: ParticipantId }) => void;
 }
 
 export interface ClientToServerEvents {
   /**
-   * Join a room, leaving any other room first. Repeating it for the room you are already in is
-   * harmless: you get the same peers back and nobody is told twice.
+   * Join a room, leaving any other room first. `token` is a join token for this room, from
+   * POST /meetings/:code/join; it also sets the name the others see. `media` is your microphone and
+   * camera state. Repeating it for the room you are already in is harmless: you get the same peers
+   * back and nobody is told twice.
    */
-  joinRoom: (payload: { roomId: RoomId; name: string; resume?: string }, ack: (result: JoinResult) => void) => void;
+  joinRoom: (
+    payload: { roomId: RoomId; token: string; resume?: string; media?: MediaState },
+    ack: (result: JoinResult) => void,
+  ) => void;
   /** Leave your room. Harmless if you are not in one. */
   leaveRoom: () => void;
+  /** Your microphone or camera was turned on or off; the rest of the room is told. */
+  updateMedia: (media: MediaState) => void;
   /** Send an offer or answer to someone in your room; anything else is dropped. */
   signal: (payload: SignalMessage & { to: ParticipantId }) => void;
 }

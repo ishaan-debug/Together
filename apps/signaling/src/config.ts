@@ -38,14 +38,18 @@ function parseUrls(name: string, scheme: RegExp, fallback: string[]): string[] {
   return urls;
 }
 
-function parseSeconds(name: string, fallback: number, min: number): number {
+function parseInteger(name: string, fallback: number, min: number, unit: string): number {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
-  const seconds = Number(raw);
-  if (!Number.isInteger(seconds) || seconds < min)
-    throw new Error(`Invalid ${name} "${raw}": expected whole seconds, at least ${min}`);
-  return seconds;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min)
+    throw new Error(`Invalid ${name} "${raw}": expected ${unit}, at least ${min}`);
+  return value;
 }
+
+const parseSeconds = (name: string, fallback: number, min: number) =>
+  parseInteger(name, fallback, min, "whole seconds");
+const parseCount = (name: string, fallback: number, min: number) => parseInteger(name, fallback, min, "a whole number");
 
 function parsePolicy(raw: string | undefined): "all" | "relay" {
   if (raw === undefined || raw === "" || raw === "all") return "all";
@@ -75,10 +79,57 @@ function parseDatabaseUrl(raw: string | undefined): string {
   return raw;
 }
 
+// In development, a fixed secret so sign-ins survive restarts. Production must set its own.
+const DEV_JWT_SECRET = "together-dev-jwt-secret-do-not-use-in-production";
+
+function parseJwtSecret(raw: string | undefined): string {
+  if (!raw) {
+    if (isProduction) throw new Error("JWT_SECRET is not set: generate one with `openssl rand -base64 48`");
+    return DEV_JWT_SECRET;
+  }
+  if (raw.length < 32) throw new Error("JWT_SECRET is too short: use at least 32 random characters");
+  return raw;
+}
+
+const corsOrigin = parseOrigins(process.env.CORS_ORIGIN);
+// Sign-in uses a cookie, so production must name the web app's origin rather than allow every site.
+if (isProduction && corsOrigin === "*") {
+  throw new Error('CORS_ORIGIN must list the web app\'s origin in production (e.g. "https://meet.example.com")');
+}
+
 export const config = {
   port: parsePort(process.env.PORT, 5000),
+  corsOrigin,
   databaseUrl: parseDatabaseUrl(process.env.DATABASE_URL),
-  corsOrigin: parseOrigins(process.env.CORS_ORIGIN),
+  auth: {
+    jwtSecret: parseJwtSecret(process.env.JWT_SECRET),
+    /** Access tokens are short-lived; the web app renews them with the refresh cookie. */
+    accessTokenTtlSeconds: parseSeconds("ACCESS_TOKEN_TTL", 15 * 60, 60),
+    /** How long a sign-in lasts without being used. Each refresh starts the period again. */
+    refreshTokenTtlSeconds: parseSeconds("REFRESH_TOKEN_TTL", 30 * 24 * 60 * 60, 60),
+    /** Secure cookies need HTTPS; browsers accept them on http://localhost too, but not on a LAN address. */
+    secureCookies: process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === "true" : isProduction,
+    /** Failed logins allowed per email address and network address in 15 minutes. */
+    loginAttemptsPer15Min: parseCount("LOGIN_ATTEMPTS_PER_15_MIN", 10, 1),
+    /** New accounts allowed per network address per hour. */
+    signupsPerHour: parseCount("SIGNUPS_PER_HOUR", 20, 1),
+  },
+  meetings: {
+    /**
+     * How long a join token can be used to enter a meeting. It is only needed to get in (and to get
+     * back in after a dropped connection, which fetches a fresh one), so it can be short.
+     */
+    joinTokenTtlSeconds: parseSeconds("JOIN_TOKEN_TTL", 5 * 60, 10),
+    /** New meetings allowed per network address per hour. */
+    createdPerHour: parseCount("MEETINGS_PER_HOUR", 60, 1),
+    /** Lookups of codes that are not a meeting, per network address per 15 minutes: stops code guessing. */
+    unknownLookupsPer15Min: parseCount("UNKNOWN_MEETING_LOOKUPS_PER_15_MIN", 30, 1),
+  },
+  /**
+   * Behind a reverse proxy (nginx, a load balancer), how many proxy hops to trust for the client's
+   * address in X-Forwarded-For. 0 (default) uses the connection's address. Rate limits depend on it.
+   */
+  trustProxy: parseCount("TRUST_PROXY_HOPS", 0, 0),
   /**
    * How long someone whose connection dropped keeps their place in a room. If they reconnect in
    * time, the other person is never told they left; otherwise they are told "lost their connection".

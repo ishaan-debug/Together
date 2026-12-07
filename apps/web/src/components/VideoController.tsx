@@ -1,27 +1,34 @@
 "use client";
 
-import { useState, type RefObject } from "react";
+import { useCallback, useState, type RefObject } from "react";
 import { motion } from "motion/react";
 import {
   GearSix,
   Microphone,
   MicrophoneSlash,
   PhoneDisconnect,
+  Users,
   VideoCamera,
   VideoCameraSlash,
 } from "@phosphor-icons/react";
 
 import DeviceSettings from "./DeviceSettings";
+import Participants from "./Participants";
 import { useSocketContext } from "@/contexts/SocketContext";
 import useWindowDimensions from "@/hooks/useWindowDimensions";
 import classes from "@/styles/components/videoController.module.scss";
 
-/** The call's control bar: microphone, camera, device settings and hang up. */
+/** The call's control bar: microphone, camera, people, device settings and hang up. */
 const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDivElement | null> }) => {
-  const { hangUp, media } = useSocketContext();
+  const { hangUp, media, peers } = useSocketContext();
   const { width } = useWindowDimensions();
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  // One panel at a time: they open in the same place.
+  const [panel, setPanel] = useState<"settings" | "people" | null>(null);
+  const toggle = (which: "settings" | "people") => setPanel((open) => (open === which ? null : which));
+  const close = useCallback(() => setPanel(null), []);
+  const settingsOpen = panel === "settings";
   const { audioEnabled, videoEnabled, setAudioEnabled, setVideoEnabled } = media;
+  const count = peers.length + 1;
 
   return (
     <>
@@ -50,11 +57,24 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
           {videoEnabled ? <VideoCamera weight="bold" /> : <VideoCameraSlash weight="bold" />}
         </button>
         <button
+          className={classes.people}
+          aria-label={`People (${count})`}
+          aria-expanded={panel === "people"}
+          aria-controls="participants"
+          title="See who is in the meeting"
+          onClick={() => toggle("people")}
+        >
+          <Users weight="bold" />
+          <span className={classes.count} aria-hidden>
+            {count}
+          </span>
+        </button>
+        <button
           aria-label="Device settings"
           aria-expanded={settingsOpen}
           aria-controls="device-settings"
           title="Choose camera, microphone and speaker"
-          onClick={() => setSettingsOpen((open) => !open)}
+          onClick={() => toggle("settings")}
         >
           <GearSix weight="bold" />
         </button>
@@ -62,7 +82,8 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
           <PhoneDisconnect weight="bold" />
         </button>
       </motion.div>
-      {settingsOpen && <DeviceSettings onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && <DeviceSettings onClose={close} />}
+      {panel === "people" && <Participants onClose={close} />}
     </>
   );
 };

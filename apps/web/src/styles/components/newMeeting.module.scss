@@ -9,6 +9,13 @@
   flex-direction: column;
 }
 
+// Keeps its height when empty so the layout does not jump when a message appears.
+.error {
+  min-height: 1.5em;
+  margin-top: 0.5em;
+  color: #c00;
+}
+
 @media (max-width: 1200px) {
   .newMeeting {
     width: 100%;

@@ -17,7 +17,7 @@ import type { RoomId } from "@together/shared";
 import CallNotice from "./CallNotice";
 import MediaNotice from "./MediaNotice";
 import VideoController from "./VideoController";
-import { useSocketContext } from "@/contexts/SocketContext";
+import { useSocketContext, type RoomError } from "@/contexts/SocketContext";
 import classes from "@/styles/components/room.module.scss";
 import grid from "@/styles/layout/grid.module.scss";
 
@@ -67,6 +67,34 @@ const LEFT_MESSAGES = {
   disconnected: "The other person lost their connection",
 } as const;
 
+const NOT_FOUND = {
+  title: "This meeting doesn't exist",
+  text: "Check the link you were sent, or start a new meeting from the start page.",
+  canRetry: false,
+};
+
+/** Why joining failed, as the page explains it. */
+const JOIN_PROBLEMS: Record<RoomError, { title: string; text: string; canRetry: boolean }> = {
+  "room-full": {
+    title: "This meeting is full",
+    text: "Calls are one-to-one for now, and two people are already here.",
+    canRetry: true,
+  },
+  "not-found": NOT_FOUND,
+  "invalid-room": NOT_FOUND,
+  "invalid-token": {
+    title: "Couldn't let you into this meeting",
+    text: "Your permission to join ran out before you got in. Try again.",
+    canRetry: true,
+  },
+  "rate-limited": {
+    title: "Too many attempts",
+    text: "This network has asked for too many meetings that don't exist. Wait a few minutes, then try again.",
+    canRetry: true,
+  },
+  offline: { title: "Can't reach the server", text: "Check your connection, then try again.", canRetry: true },
+};
+
 const Call = ({ roomId }: { roomId: RoomId }) => {
   const constraintsRef = useRef<HTMLDivElement>(null);
   const { media, stream, room, serverOnline, remote, remoteStream, remoteLeft, callState, callError, joinRoom } =
@@ -104,22 +132,16 @@ const Call = ({ roomId }: { roomId: RoomId }) => {
     status = null; // CallNotice explains it
   else if (media.status === "error") status = <Status title="Your camera is needed to join" />;
   else if (media.status !== "ready") status = <Status title="Starting your camera…" />;
-  else if (room.status === "error" && room.error === "room-full")
+  else if (room.status === "error") {
+    const problem = JOIN_PROBLEMS[room.error];
     status = (
-      <Status title="This meeting is full">
-        <p>Calls are one-to-one for now, and two people are already here.</p>
-        {tryAgain}
-        <HomeLink />
+      <Status title={problem.title}>
+        <p>{problem.text}</p>
+        {problem.canRetry && tryAgain}
+        {room.error !== "offline" && <HomeLink />}
       </Status>
     );
-  else if (room.status === "error")
-    status = (
-      <Status title="Can't reach the server">
-        <p>Check your connection, then try again.</p>
-        {tryAgain}
-      </Status>
-    );
-  else if (!joined) status = <Status title="Joining…" />;
+  } else if (!joined) status = <Status title="Joining…" />;
   else if (!remote && remoteLeft)
     status = (
       <Status title={LEFT_MESSAGES[remoteLeft]}>
@@ -150,6 +172,31 @@ const Call = ({ roomId }: { roomId: RoomId }) => {
       )}
       <motion.div className={classes.userVideo} ref={constraintsRef}>
         {remoteStream && !callError ? <video playsInline ref={showRemote} autoPlay /> : status}
+        {remoteStream && !callError && remote && (
+          <>
+            {/* They turned their camera off: say so instead of showing a black picture. */}
+            {!remote.video && (
+              <div className={classes.cameraOff} data-testid="remote-camera-off">
+                <VideoCameraSlash weight="bold" aria-hidden />
+                <span>{remote.name}&apos;s camera is off</span>
+              </div>
+            )}
+            <span className={classes.nameTag}>
+              {!remote.audio && (
+                <span className={classes.remoteMuted} title={`${remote.name} is muted`} data-testid="remote-muted">
+                  <MicrophoneSlash weight="bold" aria-hidden />
+                  <span className={classes.visuallyHidden}>{remote.name} is muted</span>
+                </span>
+              )}
+              <span data-testid="remote-name">{remote.name}</span>
+              {remote.connection === "reconnecting" && (
+                <span className={classes.reconnecting} data-testid="remote-reconnecting">
+                  · reconnecting…
+                </span>
+              )}
+            </span>
+          </>
+        )}
       </motion.div>
       <motion.div className={classes.myVideo} animate={{ x: -10, y: -10 }} drag={true} dragConstraints={constraintsRef}>
         {stream && <video playsInline muted ref={showSelf} autoPlay />}

@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Manrope } from "next/font/google";
 import type { ReactNode } from "react";
 
+import { AuthProvider } from "@/contexts/AuthContext";
 import { SocketContextProvider } from "@/contexts/SocketContext";
 
 import "@/styles/main.scss";
@@ -27,12 +28,14 @@ export const viewport: Viewport = {
   themeColor: "#000000",
 };
 
-// The provider lives in the root layout so the call survives navigating from / to /video.
+// The providers live in the root layout so the sign-in and the call survive moving between pages.
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" className={manrope.variable}>
       <body>
-        <SocketContextProvider>{children}</SocketContextProvider>
+        <AuthProvider>
+          <SocketContextProvider>{children}</SocketContextProvider>
+        </AuthProvider>
       </body>
     </html>
   );

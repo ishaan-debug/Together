@@ -31,6 +31,18 @@
     color: white;
   }
 
+  // The People button, with how many are in the meeting.
+  .people {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .count {
+    font-size: 0.75em;
+    font-weight: 700;
+  }
+
   .hangUp {
     border-color: #d33;
     box-shadow: 5px 5px #d33;

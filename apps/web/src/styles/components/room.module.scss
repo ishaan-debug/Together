@@ -1,6 +1,7 @@
 @use "../abstracts/mixins";
 
 .userVideo {
+  position: relative; // for the name tag
   // layout
   grid-column: 1 / 13;
   grid-row: 1 / 11;
@@ -163,4 +164,33 @@
   .spinner {
     animation: none;
   }
+}
+
+// The other person's name, over their video, with whether they are muted or reconnecting.
+.nameTag {
+  position: absolute;
+  z-index: 1; // above the camera-off cover
+  left: 16px;
+  bottom: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 60%;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background-color: rgba(0, 0, 0, 0.55);
+  color: white;
+  font-size: 0.9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remoteMuted {
+  display: inline-flex;
+  color: #ff6b6b;
+}
+
+.reconnecting {
+  color: #ffd666;
 }

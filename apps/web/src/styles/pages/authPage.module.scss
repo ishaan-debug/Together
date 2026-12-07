@@ -1,0 +1,105 @@
+@use "../abstracts/mixins";
+
+.page {
+  @include mixins.center;
+  width: 100vw;
+  height: 100vh;
+  padding: 16px;
+  background-color: orange;
+  overflow-y: auto;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 400px);
+  max-height: 100%;
+  padding: 28px;
+  border-radius: 12px;
+  background-color: #fff;
+  box-shadow: 8px 8px rgba(0, 0, 0, 0.6);
+  overflow-y: auto;
+
+  h1 {
+    margin: 0.5em 0 0.75em;
+    font-size: 1.6em;
+  }
+
+  button[type="submit"] {
+    align-self: stretch;
+    margin-top: 0.5em;
+  }
+}
+
+.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  color: rgba(0, 0, 0, 0.7);
+  font-size: 0.9em;
+  text-decoration: none;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+
+  label {
+    font-weight: 600;
+  }
+
+  input {
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid rgba(0, 0, 0, 0.35);
+    border-radius: 8px;
+    font: inherit;
+
+    &:focus-visible {
+      outline: 2px solid orange;
+      outline-offset: 1px;
+    }
+
+    &[aria-invalid="true"] {
+      border-color: #c00;
+    }
+  }
+}
+
+.fieldError,
+.formError {
+  color: #c00;
+  font-size: 0.9em;
+}
+
+// Keeps its height when empty so the button does not jump when a message appears.
+.formError {
+  min-height: 1.4em;
+  margin-top: 4px;
+}
+
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9em;
+  cursor: pointer;
+}
+
+.switch {
+  margin-top: 1.25em;
+  text-align: center;
+  font-size: 0.95em;
+
+  a {
+    color: #b36b00;
+    font-weight: 600;
+  }
+}

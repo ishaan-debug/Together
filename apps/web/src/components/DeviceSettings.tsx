@@ -6,6 +6,7 @@ import { X } from "@phosphor-icons/react";
 import { useSocketContext } from "@/contexts/SocketContext";
 import type { DeviceKind } from "@/hooks/useLocalMedia";
 import classes from "@/styles/components/deviceSettings.module.scss";
+import panel from "@/styles/components/panel.module.scss";
 
 const LABELS: Record<DeviceKind, { title: string; fallback: string }> = {
   videoinput: { title: "Camera", fallback: "Camera" },
@@ -53,10 +54,10 @@ const DeviceSettings = ({ onClose }: { onClose: () => void }) => {
   };
 
   return (
-    <div id="device-settings" className={classes.panel} role="dialog" aria-label="Device settings">
-      <div className={classes.header}>
+    <div id="device-settings" className={panel.panel} role="dialog" aria-label="Device settings">
+      <div className={panel.header}>
         <h2>Settings</h2>
-        <button className={classes.close} aria-label="Close settings" onClick={onClose}>
+        <button className={panel.close} aria-label="Close settings" onClick={onClose}>
           <X weight="bold" />
         </button>
       </div>
