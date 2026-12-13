@@ -1,34 +1,78 @@
 "use client";
 
-import { useCallback, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { motion } from "motion/react";
 import {
+  ChatCircleText,
   GearSix,
+  Hand,
   Microphone,
   MicrophoneSlash,
   PhoneDisconnect,
+  Smiley,
   Users,
   VideoCamera,
   VideoCameraSlash,
 } from "@phosphor-icons/react";
 
+import Chat from "./Chat";
 import DeviceSettings from "./DeviceSettings";
 import Participants from "./Participants";
+import Reactions from "./Reactions";
 import { useSocketContext } from "@/contexts/SocketContext";
 import useWindowDimensions from "@/hooks/useWindowDimensions";
+import chatClasses from "@/styles/components/chat.module.scss";
 import classes from "@/styles/components/videoController.module.scss";
 
-/** The call's control bar: microphone, camera, people, device settings and hang up. */
+type Panel = "settings" | "people" | "chat" | "reactions";
+
+/** How long a new message shows above the control bar while the chat is closed. */
+const PREVIEW_MS = 5000;
+
+/** The call's control bar: microphone, camera, people, chat, reactions and hand, device settings and hang up. */
 const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDivElement | null> }) => {
-  const { hangUp, media, peers } = useSocketContext();
+  const { hangUp, media, peers, chat, self } = useSocketContext();
+  const handUp = self?.hand != null;
   const { width } = useWindowDimensions();
   // One panel at a time: they open in the same place.
-  const [panel, setPanel] = useState<"settings" | "people" | null>(null);
-  const toggle = (which: "settings" | "people") => setPanel((open) => (open === which ? null : which));
-  const close = useCallback(() => setPanel(null), []);
+  const [panel, setPanel] = useState<Panel | null>(null);
   const settingsOpen = panel === "settings";
+  const chatOpen = panel === "chat";
   const { audioEnabled, videoEnabled, setAudioEnabled, setVideoEnabled } = media;
   const count = peers.length + 1;
+
+  // The message being written, kept while the chat is closed.
+  const [draft, setDraft] = useState("");
+  // Messages seen: what was said before you joined, and everything up to when the chat was last open.
+  const [read, setRead] = useState(() => new Set(chat.map((m) => m.id)));
+  const chatRef = useRef(chat);
+  useEffect(() => {
+    chatRef.current = chat;
+  }, [chat]);
+  const markRead = useCallback(() => setRead(new Set(chatRef.current.map((m) => m.id))), []);
+  const unread = chatOpen ? [] : chat.filter((m) => m.from !== self?.id && !read.has(m.id));
+
+  const open = (which: Panel | null) => {
+    // Opening or closing the chat marks everything in it as seen.
+    if (chatOpen || which === "chat") markRead();
+    setPanel(which);
+  };
+  const toggle = (which: Panel) => open(panel === which ? null : which);
+  const close = useCallback(() => setPanel(null), []);
+  const closeChat = useCallback(() => {
+    markRead();
+    setPanel(null);
+  }, [markRead]);
+
+  // The newest unread message shows for a few seconds; this is the one that has shown long enough.
+  const latest = unread.at(-1) ?? null;
+  const [expired, setExpired] = useState<string | null>(null);
+  useEffect(() => {
+    if (!latest) return;
+    const timer = setTimeout(() => setExpired(latest.id), PREVIEW_MS);
+    return () => clearTimeout(timer);
+  }, [latest]);
+  const preview = latest && latest.id !== expired ? latest : null;
 
   return (
     <>
@@ -70,6 +114,31 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
           </span>
         </button>
         <button
+          className={classes.people}
+          aria-label={unread.length > 0 ? `Chat (${unread.length} unread)` : "Chat"}
+          aria-expanded={chatOpen}
+          aria-controls="chat"
+          title="Chat with everyone in the meeting"
+          onClick={() => toggle("chat")}
+        >
+          <ChatCircleText weight="bold" />
+          {unread.length > 0 && (
+            <span className={chatClasses.badge} aria-hidden data-testid="chat-unread">
+              {unread.length > 99 ? "99+" : unread.length}
+            </span>
+          )}
+        </button>
+        <button
+          className={handUp ? classes.handUp : undefined}
+          aria-label={handUp ? "Reactions (your hand is raised)" : "Reactions"}
+          aria-expanded={panel === "reactions"}
+          aria-controls="reactions"
+          title="Send a reaction or raise your hand"
+          onClick={() => toggle("reactions")}
+        >
+          {handUp ? <Hand weight="fill" /> : <Smiley weight="bold" />}
+        </button>
+        <button
           aria-label="Device settings"
           aria-expanded={settingsOpen}
           aria-controls="device-settings"
@@ -84,6 +153,16 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
       </motion.div>
       {settingsOpen && <DeviceSettings onClose={close} />}
       {panel === "people" && <Participants onClose={close} />}
+      {panel === "reactions" && <Reactions onClose={close} />}
+      {chatOpen && <Chat onClose={closeChat} draft={draft} setDraft={setDraft} />}
+      {/* Always there, so screen readers read out each preview as it appears. Clicking one opens the chat. */}
+      <div role="status">
+        {preview && (
+          <button className={chatClasses.preview} data-testid="chat-preview" onClick={() => open("chat")}>
+            <strong>{preview.name}:</strong> {preview.text}
+          </button>
+        )}
+      </div>
     </>
   );
 };

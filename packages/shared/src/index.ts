@@ -6,13 +6,10 @@ export type * from "./auth.js";
 export type * from "./meetings.js";
 
 import type { SignupRequest } from "./auth.js";
-import type { MediaState, SignalData } from "./events.js";
+import type { MediaKind, MediaState, MediasoupObject, Role } from "./events.js";
 
 /** A meeting code such as "abc-defg-hij": 10 lowercase letters, about 47 bits of randomness. */
 export type RoomId = string;
-
-/** One-to-one calls for now; the SFU in Phase 2 raises this. */
-export const MAX_ROOM_SIZE = 2;
 
 const ROOM_ID_PATTERN = /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/;
 const LETTERS = "abcdefghijklmnopqrstuvwxyz";
@@ -54,16 +51,18 @@ export function parseRoomInput(input: string): RoomId | null {
   return null;
 }
 
-/** A call's session name: short, so it cannot be used to push large messages through the server. */
-export function isSessionId(value: unknown): value is string {
+/** A media server object's ID (transport, producer, consumer): mediasoup makes UUIDs. */
+export function isMediaId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 64;
 }
 
-/** Checks an offer or answer that came over the network before anything uses it. */
-export function isSignalData(data: unknown): data is SignalData {
-  if (typeof data !== "object" || data === null) return false;
-  const { type, sdp } = data as Record<string, unknown>;
-  return (type === "offer" || type === "answer") && typeof sdp === "string" && sdp.length > 0;
+export function isMediaKind(value: unknown): value is MediaKind {
+  return value === "audio" || value === "video";
+}
+
+/** A plain JSON object, as mediasoup's parameter objects are; mediasoup checks what is inside. */
+export function isMediasoupObject(value: unknown): value is MediasoupObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Checks a microphone/camera state that came over the network. */
@@ -71,6 +70,69 @@ export function isMediaState(value: unknown): value is MediaState {
   if (typeof value !== "object" || value === null) return false;
   const { audio, video } = value as Record<string, unknown>;
   return typeof audio === "boolean" && typeof video === "boolean";
+}
+
+// --- Reactions: the only ones the server passes on.
+
+export const REACTIONS = ["👍", "❤️", "😂", "😮", "👏", "🎉"] as const;
+export type Reaction = (typeof REACTIONS)[number];
+
+/** What each reaction means, for screen readers and button labels. */
+export const REACTION_NAMES: Record<Reaction, string> = {
+  "👍": "thumbs up",
+  "❤️": "heart",
+  "😂": "laughing",
+  "😮": "surprised",
+  "👏": "clapping",
+  "🎉": "celebrating",
+};
+
+export function isReaction(value: unknown): value is Reaction {
+  return typeof value === "string" && (REACTIONS as readonly string[]).includes(value);
+}
+
+// --- Roles
+
+const ROLES: readonly Role[] = ["host", "moderator", "participant"];
+
+export function isRole(value: unknown): value is Role {
+  return typeof value === "string" && (ROLES as readonly string[]).includes(value);
+}
+
+/**
+ * Whether `actor` may mute, lower the hand of, or remove `target`: the host may act on anyone else, a
+ * moderator on participants only. The server decides by this; the web app uses it to offer only
+ * what will be allowed.
+ */
+export const canModerate = (actor: { id: string; role: Role }, target: { id: string; role: Role }): boolean =>
+  actor.id !== target.id && (actor.role === "host" || (actor.role === "moderator" && target.role === "participant"));
+
+/** What a role is called on screen. */
+export const ROLE_NAMES: Record<Role, string> = { host: "Host", moderator: "Moderator", participant: "Participant" };
+
+// --- Chat: the same rule in the message box and on the server.
+
+export const CHAT_MESSAGE_MAX_LENGTH = 1000;
+
+/** Control characters other than tab and line break, and the ones that reverse the direction of text. */
+// eslint-disable-next-line no-control-regex
+const CHAT_HIDDEN_CHARACTERS = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F‪-‮⁦-⁩]/g;
+
+/**
+ * A chat message's text as it will be shown: invisible control characters removed (direction
+ * overrides included, so a message cannot make text appear reversed), Windows line breaks made plain,
+ * at most one empty line in a row, and spaces trimmed from both ends. Null if that leaves nothing, or
+ * more than CHAT_MESSAGE_MAX_LENGTH characters.
+ */
+export function cleanChatText(value: unknown): string | null {
+  // Far too long already: no need to clean it to know.
+  if (typeof value !== "string" || value.length > CHAT_MESSAGE_MAX_LENGTH * 4) return null;
+  const text = value
+    .replace(/\r\n?/g, "\n")
+    .replace(CHAT_HIDDEN_CHARACTERS, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return text.length > 0 && text.length <= CHAT_MESSAGE_MAX_LENGTH ? text : null;
 }
 
 // --- Accounts: the same rules in the sign-up form and on the server (the database enforces them too).

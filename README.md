@@ -8,13 +8,15 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for the plan of action and progress.
 
 | Path | What it is |
 |---|---|
-| `apps/signaling` | Node + Socket.IO signaling server |
+| `apps/signaling` | Node + Socket.IO signaling server, which also runs the mediasoup media server (SFU) |
 | `apps/web` | Next.js client, run as a Node server (`next start`) so meeting links like `/room/abc-defg-hij` need no host rewrite rules |
 | `packages/shared` | Code shared by client and server: the Socket.IO event contract and meeting-code helpers. Node runs it as TypeScript directly, so it has no build step |
 
 ## Setup
 
-Requires Node 22.18+ (for running TypeScript without a build step; CI uses Node 24). From the repo root:
+Requires Node 22.18+ (for running TypeScript without a build step; CI uses Node 24). On install, mediasoup
+downloads its prebuilt media worker for this platform from its GitHub releases (npm 12 asks for this
+install script to be allowed; `allowScripts` in `package.json` allows it). From the repo root:
 
 ```sh
 npm install              # installs every workspace
@@ -106,7 +108,8 @@ start page ("There's no meeting with that code") or on the meeting page ("This m
   valid 5 minutes, for that one meeting, carrying the name the others will see (your account's name, or
   "Guest"). The signaling server refuses `joinRoom` without a valid token for that room, so a browser
   cannot pick its own name, enter a meeting that does not exist, or reuse a token for another meeting.
-- Every other signaling event (offers and answers, microphone/camera updates, leaving) only acts inside
+- Every other signaling event (media requests, microphone/camera updates, chat, reactions, raised hands,
+  leaving) only acts inside
   the room the connection was admitted to. Coming back after a dropped connection fetches a fresh token.
 - Join tokens and access tokens are signed with the same `JWT_SECRET` but for different audiences, so
   neither is accepted in place of the other.
@@ -117,10 +120,139 @@ start page ("There's no meeting with that code") or on the meeting page ("This m
 ### Who is in the meeting
 
 The server keeps each room's participants: their name, whether they joined as a guest, whether their
-microphone and camera are on, and whether they are connected or reconnecting. Everyone gets the list when
-joining and every change after that (`participantUpdated`). In a call you see when the other person mutes,
-turns their camera off, or is reconnecting, and **People** in the control bar lists everyone. Room state
-is kept in memory on one server for now; Redis comes with roadmap step 3.1.
+microphone and camera are on, whether their hand is raised, and whether they are connected or
+reconnecting. Everyone gets the list when
+joining and every change after that (`participantUpdated`). **People** in the control bar lists everyone.
+Room state is kept in memory on one server for now; Redis comes with roadmap step 3.1.
+
+### The video grid
+
+Everyone in the meeting has a tile, sized to fill the screen: the others first, you last. Each tile
+shows the person's name and whether they are muted, have their camera off, or are reconnecting. Alone,
+a tile with the invite link takes the others' place.
+
+- **Active speaker:** whoever is talking gets a green border, and it moves as people take turns. The
+  media server works it out from everyone's microphone and tells the room when it changes
+  (`activeSpeaker`), so everyone sees the same person highlighted. Someone who mutes, or leaves, loses
+  the highlight.
+- **Layout:** tiles keep a 16:9 shape. The page tries every number of columns and keeps the one with the
+  largest tiles, so 4 people make a 2 × 2 grid on a laptop and a column on a phone.
+- **Room limit:** meetings hold up to 10 people (`MAX_ROOM_SIZE`). After that, newcomers are told the
+  meeting is full and how many it holds. The limit is there because each browser receives everyone's
+  video at full quality until simulcast (roadmap 3.3).
+- **When someone leaves,** the others see "Alice left" (or "lost their connection") for a few seconds,
+  and the grid closes up.
+
+### Chat
+
+**Chat** in the control bar opens the meeting's chat. Messages go to everyone in the meeting; there are
+no private messages yet.
+
+- **What a message can hold:** plain text, up to 1,000 characters, with line breaks (Shift+Enter).
+  - Web addresses (`http`/`https`) become links that open in a new tab.
+  - Nothing else is formatted, and HTML shows as text.
+  - Invisible control characters, and those that reverse the direction of text, are removed.
+  - The message box and the server apply the same rule (`cleanChatText` in `@together/shared`).
+- **Who sent it:** the server sets each message's ID, time, sender and name, so nobody can post as
+  someone else.
+- **History:** the meeting keeps its last 200 messages while it is open. People who join late, or
+  reload the page, see the conversation. When the last person leaves, the chat is gone: nothing is
+  saved to the database. Saving chat comes with meeting history (roadmap 3.5).
+- **While the panel is closed:**
+  - The Chat button counts unread messages.
+  - New messages show briefly above the control bar.
+  - What you were writing is kept.
+- **Limits:** each person can send 5 messages in any 5 seconds. A refused message comes back to the
+  box with the reason, to send again. While the connection to the server is down, sending waits.
+- **API:** `sendChat({ text })`, which replies with the message or why it was refused. Everyone in the
+  room gets `chatMessage`, and the `joinRoom` reply carries `chat`, the recent messages. The server
+  side is `apps/signaling/src/chat.ts`, and the panel is `apps/web/src/components/Chat.tsx`.
+
+### Reactions and raised hands
+
+**Reactions** in the control bar opens the reactions and the raise-hand button.
+
+- **Reactions:** 👍 ❤️ 😂 😮 👏 🎉.
+  - Each rises over the sender's tile for everyone, them included, for about four seconds.
+  - With reduced motion turned on, it fades in place instead.
+  - Screen readers hear "Alice reacted with thumbs up".
+  - The server passes on only these six, from the person it knows sent them, and keeps none.
+  - Each person can send 10 in any 5 seconds.
+- **Raised hand:** it is part of each person's presence, like being muted (`hand` on a participant:
+  the time it went up, by the server's clock).
+  - The others see it on the tile, as a short "Alice raised their hand" notice, and in **People**, where
+    raised hands come first in the order they went up.
+  - While your hand is up, the Reactions button shows a hand.
+  - It stays up through a reconnect and goes when you leave.
+  - You lower it yourself; the host and moderators can also lower it (see Roles).
+- **API:** `react({ emoji })`, which everyone in the room gets as `reaction`, and
+  `raiseHand({ raised })`, which replies with you as the room sees you. The others get
+  `participantUpdated`.
+
+### Roles
+
+Every meeting has one **host** and may have **moderators**; everyone else is a **participant**. Roles
+show on the tiles and in **People**.
+
+- **Who is host** (rules in `apps/signaling/src/roles.ts`):
+  - The account that created the meeting, whenever it is in it. The server knows this from a
+    `creator` claim it signs into the join token; a browser can't claim it.
+  - In a meeting started as a guest, the first person in.
+  - A creator who joins takes the role back, unless a host handed it to someone (then they join as
+    moderator).
+  - A host who is reconnecting keeps the role. When the host leaves for good, it passes to the creator's
+    account if present, then to a moderator, then to whoever has been there longest.
+- **What each role can do:**
+
+  | | Mute others | Lower hands | Remove | Make moderator or host | Lock |
+  |---|---|---|---|---|---|
+  | Host | anyone | anyone | anyone | yes | yes |
+  | Moderator | participants | participants | participants | no | no |
+  | Participant | no | no | no | no | no |
+
+  The People panel offers only what your role allows, but the server checks every request anyway.
+  Handing over the host role makes you a moderator. Removing someone and handing over the host role
+  each ask once more.
+- **Mute** stops the microphone at the media server, not only on the page: the server passes on
+  someone's microphone only while it is on, whoever turned it off. Only the person can turn it back on;
+  a rejoin doesn't undo it. Nobody can turn someone else's camera off or microphone on.
+- **Remove:** the person sees "You were removed from the meeting"; the others see who was removed.
+  A signed-in account can't come back while the meeting is open. A guest can (a new tab is a new
+  guest, so they can't be recognised): lock the meeting to keep them out.
+- **Lock** (host, from People): newcomers see "This meeting is locked". People reconnecting within the
+  grace period, and the creator's account, still get in. Letting people ask to come in is the waiting
+  room (roadmap 2.8).
+- Roles, the lock and removed accounts are kept in memory and forgotten when the meeting empties.
+  Assigning co-hosts in advance comes with scheduled meetings (roadmap 3.5).
+- **API:** `muteParticipant`, `lowerHand`, `removeParticipant` (each `{ id }`), `setRole({ id, role })` and
+  `lockRoom({ locked })`. Each replies `ok` with your own state, or `not-in-room`, `invalid`,
+  `not-found` or `not-allowed`. The person affected gets `selfUpdated` (or `removed`); everyone gets
+  `participantUpdated`, `peerLeft` with reason `removed`, or `roomLocked`. Joining can fail with
+  `locked` or `removed`.
+
+### Media server (SFU)
+
+Calls go through the server: each browser sends its camera and microphone to it once, and it forwards
+them to everyone else in the meeting. This uses [mediasoup](https://mediasoup.org), which runs inside the
+signaling server (`apps/signaling/src/media/`) and in the browser (`apps/web/src/lib/mediaSession.ts`).
+
+- **Workers:** separate processes that move the media, one CPU core each (`MEDIASOUP_WORKERS`). Each
+  listens on a single port for UDP and TCP, starting at 40000 (`MEDIASOUP_PORT`).
+- **Routers:** each meeting gets one when the first person joins, on the next worker in turn. It is
+  closed when the last person leaves.
+- **Transports:** each person has two connections to the server, one to send and one to receive. A
+  dropped connection to the signaling server doesn't stop them, so the call carries on while the page
+  reconnects. If the media path itself breaks, the page repairs it with an ICE restart.
+- **Who can receive what:** each browser only acts on its own connections, and can only receive what
+  someone in the same meeting is sending.
+- **The announced address:** browsers must be able to reach the server at the address it announces.
+  In development that is 127.0.0.1, so only browsers on this machine can join (Chrome then uses TCP to
+  port 40000). To test from a phone on the same Wi-Fi, set `MEDIASOUP_ANNOUNCED_ADDRESS` (and
+  `TURN_EXTERNAL_IP`) to this machine's LAN address.
+- **Production:** set `MEDIASOUP_ANNOUNCED_ADDRESS` to the server's public IP address, and open the
+  worker ports for UDP and TCP.
+- **Restarts:** if the server restarts, everyone's media restarts with it. The pages rejoin and set
+  their media up again by themselves, within a few seconds.
 
 ### STUN and TURN
 
@@ -133,7 +265,7 @@ See `apps/signaling/.env.example` for every setting.
 ### When connections drop
 
 - **Connection to the signaling server drops** (Wi-Fi blip, laptop sleep): the call keeps running, because
-  media goes directly between the browsers. The page shows "Reconnecting…" and rejoins on its own. If it is
+  media has its own connections to the media server. The page shows "Reconnecting…" and rejoins on its own. If it is
   back within 15 seconds (`RECONNECT_GRACE_SECONDS`), the other person only sees "reconnecting…" by
   your name; after that they see "The other person lost their connection", and the call is set up again
   once it returns.
@@ -141,8 +273,10 @@ See `apps/signaling/.env.example` for every setting.
   restart, showing "Reconnecting…" meanwhile. If nothing works for 30 seconds, the call ends with a message.
 - **Closing the tab or hanging up** tells the other person at once.
 
-To check the relay works, start the signaling server with `ICE_TRANSPORT_POLICY=relay`: every call then goes
-through TURN, as it would on a network that blocks direct connections. If no route works, the call ends after
-20 seconds with "Couldn't connect to the other person".
+To check the relay works, start the signaling server with `ICE_TRANSPORT_POLICY=relay`: every call then
+reaches the media server through TURN, as it would on a network that blocks direct connections. The coturn
+container cannot reach 127.0.0.1 on this machine, so also set `MEDIASOUP_ANNOUNCED_ADDRESS` to this
+machine's LAN address. If no route works, the call ends after 20 seconds with "Couldn't connect to the
+meeting's media server".
 
-To try a call, run both servers and open the app in two browser windows. In one, press **New meeting** and copy the invite link (like `http://localhost:3000/room/abc-defg-hij`); in the other, paste the link (or just the code, like `abc-defg-hij`) into **Join**. Calls are one-to-one for now, so a third person sees that the meeting is full.
+To try a call, run both servers and open the app in two browser windows. In one, press **New meeting** and copy the invite link (like `http://localhost:3000/room/abc-defg-hij`); in the other, paste the link (or just the code, like `abc-defg-hij`) into **Join**. Open more windows with the same link to see the grid fill up.

@@ -1,0 +1,62 @@
+// The reactions panel: narrower than the other panels. ("div." so these win over the shared .panel
+// rules, whichever stylesheet loads first.)
+div.reactions {
+  width: min(calc(100vw - 32px), 360px);
+}
+
+.choices {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  margin: 4px 0 14px;
+}
+
+// Undo the global button look: a large emoji to tap.
+.emoji {
+  flex: 1;
+  margin: 0;
+  padding: 6px 0;
+  font-size: 1.6em;
+  line-height: 1.2;
+  border: none;
+  border-radius: 10px;
+  box-shadow: none;
+  transform: none;
+  background: transparent;
+
+  &:hover:not(:disabled),
+  &:focus-visible {
+    background-color: #f1f1f1;
+  }
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+}
+
+.hand {
+  width: 100%;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font: inherit;
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+}
+
+// Your hand is up.
+.raised {
+  background-color: #ffd666;
+}
+
+.problem {
+  margin: 10px 0 0;
+  font-size: 0.85em;
+  color: #b00020;
+}

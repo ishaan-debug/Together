@@ -7,6 +7,9 @@
 
   align-self: center;
   justify-self: center;
+  // Above the video tiles (their speaking highlight is layered), also when dragged over them.
+  position: relative;
+  z-index: 3;
 
   // styling
   border-radius: 10px;
@@ -47,6 +50,11 @@
     border-color: #d33;
     box-shadow: 5px 5px #d33;
   }
+
+  // Your hand is raised: the Reactions button says so.
+  .handUp {
+    background-color: #ffd666;
+  }
 }
 
 @supports (backdrop-filter: blur(12px)) {
@@ -59,5 +67,23 @@
 @media (max-width: 1200px) {
   .controller {
     grid-column: 1/10;
+  }
+}
+
+// Seven buttons fit across a phone (390px wide and up).
+@media (max-width: 600px) {
+  .controller {
+    grid-column: 1/13;
+    padding: 10px;
+    gap: 6px;
+
+    button {
+      padding: 8px 9px;
+      font-size: 1.05em;
+    }
+
+    .people {
+      gap: 4px;
+    }
   }
 }

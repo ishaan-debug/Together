@@ -10,8 +10,9 @@ import { deleteExpiredSessions } from "./auth/sessions.js";
 import { config } from "./config.js";
 import { checkDatabase, databaseIsUp, DatabaseNotReadyError, describeUrl, pool } from "./db/index.js";
 import { apiErrorHandler } from "./http.js";
+import { describeMediaServer, startMediaServer } from "./media/sfu.js";
 import { meetingsRouter } from "./meetings/routes.js";
-import { registerRoomHandlers, type SocketData } from "./rooms.js";
+import { announceActiveSpeakers, registerRoomHandlers, type SocketData } from "./rooms.js";
 
 // Refuse to start without a usable database, with a message that says what to do.
 try {
@@ -19,6 +20,18 @@ try {
 } catch (error) {
   if (!(error instanceof DatabaseNotReadyError)) throw error;
   console.error(error.message);
+  await pool.end();
+  process.exit(1);
+}
+
+// The media server, before any browser can join a room. A port already in use stops the start.
+try {
+  await startMediaServer();
+} catch (error) {
+  console.error(
+    `Could not start the media server (${describeMediaServer()}):`,
+    error instanceof Error ? error.message : error,
+  );
   await pool.end();
   process.exit(1);
 }
@@ -62,6 +75,7 @@ const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string,
   cors: { ...corsOptions, methods: ["GET", "POST"] },
 });
 
+announceActiveSpeakers(io);
 io.on("connection", (socket) => {
   registerRoomHandlers(io, socket);
 });
@@ -71,4 +85,5 @@ server.listen(config.port, () => {
   console.log(`Database: ${describeUrl(config.databaseUrl)}`);
   const { stunUrls, turnUrls, transportPolicy } = config.ice;
   console.log(`ICE: ${stunUrls.length} STUN, ${turnUrls.length} TURN URL(s), policy "${transportPolicy}"`);
+  console.log(`Media server: ${describeMediaServer()}`);
 });

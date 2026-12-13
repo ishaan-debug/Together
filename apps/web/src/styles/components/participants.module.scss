@@ -6,6 +6,7 @@
 
 .person {
   display: flex;
+  flex-wrap: wrap; // an open actions menu takes a line of its own, under the row
   align-items: center;
   gap: 10px;
   padding: 10px 0;
@@ -38,6 +39,12 @@
   color: #d33;
 }
 
+.hand {
+  display: inline-flex;
+  font-size: 1.15em;
+  color: #b8860b;
+}
+
 .visuallyHidden {
   position: absolute;
   width: 1px;
@@ -45,4 +52,97 @@
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+.role {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.8em;
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+// The host's switch that locks the meeting to newcomers.
+.lock {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 4px 0 8px;
+  cursor: pointer;
+
+  input {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    accent-color: #000;
+  }
+
+  .note {
+    flex-basis: 100%;
+    padding-left: 26px;
+    font-size: 0.9em;
+  }
+}
+
+.lockNote {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 8px;
+  color: rgba(0, 0, 0, 0.7);
+}
+
+.problem {
+  margin: 4px 0 8px;
+  color: #b00;
+}
+
+// Undo the global button look for the small "more" icon.
+button.more {
+  display: inline-flex;
+  margin: 0;
+  padding: 4px;
+  border: none;
+  box-shadow: none;
+  transform: none;
+  background: transparent;
+  font-size: 1.15em;
+}
+
+.menu {
+  display: flex;
+  flex-direction: column;
+  flex-basis: 100%;
+  padding: 4px;
+  border-radius: 8px;
+  background-color: rgba(0, 0, 0, 0.04);
+  border: 1px solid rgba(0, 0, 0, 0.15);
+
+  button {
+    margin: 0;
+    padding: 8px 10px;
+    border: none;
+    border-radius: 6px;
+    box-shadow: none;
+    transform: none;
+    background: transparent;
+    font: inherit;
+    justify-content: flex-start;
+    text-align: left;
+
+    &:hover,
+    &:focus-visible {
+      background-color: rgba(0, 0, 0, 0.08);
+    }
+  }
+}
+
+button.danger {
+  color: #b00;
+}
+
+.confirm {
+  margin: 4px 10px 6px;
+  white-space: normal;
 }

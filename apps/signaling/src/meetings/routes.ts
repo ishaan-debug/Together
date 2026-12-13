@@ -4,7 +4,7 @@
 //   POST /meetings/:code/join  → 200 JoinTicket: a short-lived token for the joinRoom event
 //
 // Guests may use all three. A Bearer access token makes the caller the meeting's creator, and puts
-// the account's name in the join token.
+// the account's name in the join token (and, for the creator, the claim that makes them host).
 
 import express, { type Request } from "express";
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
@@ -113,12 +113,18 @@ export function meetingsRouter() {
         .update(meetings)
         .set({ lastUsedAt: sql`now()` })
         .where(eq(meetings.code, code))
-        .returning({ code: meetings.code });
+        .returning({ code: meetings.code, createdBy: meetings.createdBy });
       if (!meeting) throw notFound();
       const user = await caller(res.locals.userId as string | null);
       const name = user?.displayName ?? GUEST_NAME;
       const body: JoinTicket = {
-        token: await signJoinToken({ roomId: meeting.code, name, userId: user?.id ?? null }),
+        token: await signJoinToken({
+          roomId: meeting.code,
+          name,
+          userId: user?.id ?? null,
+          // The account that started the meeting is its host whenever it is there.
+          creator: !!user && meeting.createdBy === user.id,
+        }),
         expiresIn: config.meetings.joinTokenTtlSeconds,
         name,
       };

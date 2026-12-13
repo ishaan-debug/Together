@@ -1,12 +1,15 @@
 // Runtime configuration, read once from environment variables at startup.
 
+import { availableParallelism } from "node:os";
+import { isIP } from "node:net";
+
 const isProduction = process.env.NODE_ENV === "production";
 
-function parsePort(raw: string | undefined, fallback: number): number {
+function parsePort(raw: string | undefined, fallback: number, name = "PORT"): number {
   if (raw === undefined || raw === "") return fallback;
   const port = Number(raw);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid PORT "${raw}": expected an integer between 1 and 65535`);
+    throw new Error(`Invalid ${name} "${raw}": expected an integer between 1 and 65535`);
   }
   return port;
 }
@@ -91,6 +94,31 @@ function parseJwtSecret(raw: string | undefined): string {
   return raw;
 }
 
+// --- Media server (mediasoup). Browsers send their media to this machine, so it must be reachable at
+// the address it announces. In development that is 127.0.0.1 (browsers on this machine only).
+
+/** The address browsers are told to send media to: an IP address or a host name. */
+const announcedAddress = process.env.MEDIASOUP_ANNOUNCED_ADDRESS?.trim() ?? "";
+if (isProduction && !announcedAddress) {
+  throw new Error(
+    "MEDIASOUP_ANNOUNCED_ADDRESS is not set: browsers need this server's public IP address (or host name) to send media to",
+  );
+}
+
+function parseListenIp(raw: string | undefined): string {
+  // With an announced address, listen on every interface (it is usually not this machine's own
+  // address, e.g. behind NAT or in a container); without one, only browsers on this machine connect.
+  if (!raw) return announcedAddress ? "0.0.0.0" : "127.0.0.1";
+  if (!isIP(raw)) throw new Error(`Invalid MEDIASOUP_LISTEN_IP "${raw}": expected an IP address`);
+  return raw;
+}
+
+const mediaWorkers = parseCount("MEDIASOUP_WORKERS", isProduction ? availableParallelism() : 1, 1);
+const mediaPort = parsePort(process.env.MEDIASOUP_PORT, 40000, "MEDIASOUP_PORT");
+if (mediaPort + mediaWorkers - 1 > 65535) {
+  throw new Error(`MEDIASOUP_PORT ${mediaPort} leaves no room for ${mediaWorkers} workers (one port each)`);
+}
+
 const corsOrigin = parseOrigins(process.env.CORS_ORIGIN);
 // Sign-in uses a cookie, so production must name the web app's origin rather than allow every site.
 if (isProduction && corsOrigin === "*") {
@@ -135,6 +163,26 @@ export const config = {
    * time, the other person is never told they left; otherwise they are told "lost their connection".
    */
   reconnectGraceMs: parseSeconds("RECONNECT_GRACE_SECONDS", 15, 1) * 1000,
+  /**
+   * The most people in one meeting, counting anyone whose place is kept while they reconnect. Each
+   * person receives everyone else's video at full quality (until simulcast, roadmap 3.3), so each
+   * browser's download and decoding limit this, not the server.
+   */
+  maxRoomSize: parseCount("MAX_ROOM_SIZE", 10, 2),
+  media: {
+    /**
+     * mediasoup worker processes; each uses at most one CPU core, and rooms are spread across them.
+     * One in development; one per core in production.
+     */
+    workers: mediaWorkers,
+    listenIp: parseListenIp(process.env.MEDIASOUP_LISTEN_IP),
+    /** Undefined: browsers are told the listen address itself. */
+    announcedAddress: announcedAddress || undefined,
+    /** Worker n takes this port + n, for both UDP and TCP: open that range in the firewall. */
+    port: mediaPort,
+    /** The most each person may send, in bits per second (audio and video together). */
+    maxIncomingBitrate: parseCount("MEDIASOUP_MAX_INCOMING_BITRATE", 1_500_000, 100_000),
+  },
   ice: {
     stunUrls: parseUrls("STUN_URLS", /^stuns?:/, ["stun:stun.l.google.com:19302"]),
     turnUrls,

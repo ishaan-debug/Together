@@ -1,55 +1,27 @@
 @use "../abstracts/mixins";
 
-.userVideo {
-  position: relative; // for the name tag
-  // layout
+// The area above the control bar: the video grid, or a message while there is no call yet.
+.stage {
+  position: relative;
+  // layout: every row of the page grid but the last, which holds the control bar
   grid-column: 1 / 13;
-  grid-row: 1 / 11;
+  grid-row: 1 / 10;
   align-self: stretch;
+  min-height: 0;
+  overflow: hidden;
+  // The control bar is taller than its row; leave it room so it never covers the tiles.
+  margin-bottom: 30px;
+}
 
-  // child layout
+// While there is no call to show: a message on black.
+.idle {
   @include mixins.center;
   overflow: hidden;
-
-  // styling
-  // padding: 20px;
   background-color: #000000;
   border-radius: 20px;
 }
 
-.myVideo {
-  // layout
-  grid-column: 1 / 13;
-  grid-row: 8 / 11;
-  height: 100%;
-  // width: 20%;
-  justify-self: end;
-  align-self: end;
-
-  // child layout
-  @include mixins.center;
-
-  // styling
-  // padding: 20px;
-  position: relative;
-  background-color: #000000;
-  border-radius: 17px;
-  overflow: hidden;
-}
-
-.userVideo video,
-.myVideo video {
-  height: 100%;
-  object-fit: contain;
-}
-
-@media (max-width: 1200px) {
-  .myVideo {
-    width: 35%;
-  }
-}
-
-// What the big area shows while there is no video from the other person.
+// What the stage (or the waiting tile) shows while there is no video.
 .status {
   @include mixins.center;
   flex-direction: column;
@@ -90,58 +62,43 @@
   color: orange;
 }
 
-// Covers your own preview while the camera is off (the other person sees black).
-.cameraOff {
-  position: absolute;
-  inset: 0;
-  @include mixins.center;
-  flex-direction: column;
-  gap: 6px;
-  background-color: #1c1c1c;
-  color: rgba(255, 255, 255, 0.85);
-  font-size: 0.95em;
-
-  svg {
-    font-size: 1.8em;
-  }
-}
-
-.mutedBadge {
-  position: absolute;
-  left: 10px;
-  bottom: 10px;
-  @include mixins.center;
-  padding: 6px;
-  border-radius: 50%;
-  background-color: #d33;
-  color: white;
-}
-
-.visuallyHidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
-// "Reconnecting…" while the server or the other person is unreachable; the call stays on screen.
-.banner {
+// Pills over the top of the call, stacked: "Reconnecting…", who just left, whose hand just went up.
+.notices {
   position: absolute;
   top: 20px;
   left: 0;
   right: 0;
   z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none; // the call underneath stays usable around them
+}
+
+.banner,
+.notice {
   width: fit-content;
   max-width: 90vw;
-  margin: 0 auto;
   padding: 10px 18px;
   border-radius: 999px;
-  background-color: #fff3cd;
-  color: #4a3b00;
   @include mixins.center;
   gap: 10px;
+}
+
+.banner {
+  background-color: #fff3cd;
+  color: #4a3b00;
+}
+
+.notice {
+  background-color: rgba(255, 255, 255, 0.92);
+  color: #222;
+}
+
+.handNotice {
+  background-color: #ffd666;
+  color: #3d2e00;
 }
 
 .spinner {
@@ -164,33 +121,4 @@
   .spinner {
     animation: none;
   }
-}
-
-// The other person's name, over their video, with whether they are muted or reconnecting.
-.nameTag {
-  position: absolute;
-  z-index: 1; // above the camera-off cover
-  left: 16px;
-  bottom: 16px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 60%;
-  padding: 4px 10px;
-  border-radius: 6px;
-  background-color: rgba(0, 0, 0, 0.55);
-  color: white;
-  font-size: 0.9em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.remoteMuted {
-  display: inline-flex;
-  color: #ff6b6b;
-}
-
-.reconnecting {
-  color: #ffd666;
 }

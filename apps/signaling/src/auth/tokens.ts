@@ -50,11 +50,16 @@ export type JoinClaims = {
   name: string;
   /** The account they joined with, or null for a guest. */
   userId: string | null;
+  /**
+   * The account created this meeting, as the database says; it becomes the host (see roles.ts). Only
+   * ever true with an account: a guest who started a meeting cannot be recognised later.
+   */
+  creator: boolean;
 };
 
-export async function signJoinToken({ roomId, name, userId }: JoinClaims): Promise<string> {
+export async function signJoinToken({ roomId, name, userId, creator }: JoinClaims): Promise<string> {
   return sign(
-    { room: roomId, name, ...(userId && { sub: userId }) },
+    { room: roomId, name, ...(userId && { sub: userId, ...(creator && { creator: true }) }) },
     JOIN_AUDIENCE,
     config.meetings.joinTokenTtlSeconds,
   );
@@ -65,7 +70,8 @@ export async function verifyJoinToken(token: unknown): Promise<JoinClaims | null
   if (typeof token !== "string" || !token || token.length > 2048) return null;
   const payload = await verify(token, JOIN_AUDIENCE);
   if (!payload || !isRoomId(payload.room) || typeof payload.name !== "string" || !payload.name) return null;
-  return { roomId: payload.room, name: payload.name, userId: typeof payload.sub === "string" ? payload.sub : null };
+  const userId = typeof payload.sub === "string" ? payload.sub : null;
+  return { roomId: payload.room, name: payload.name, userId, creator: userId !== null && payload.creator === true };
 }
 
 /** 256 random bits; only its hash is stored. */

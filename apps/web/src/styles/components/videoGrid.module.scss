@@ -1,0 +1,185 @@
+@use "../abstracts/mixins";
+
+// Tiles are sized in script (useTileLayout) to fill this box; it centres them.
+.grid {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-content: center;
+  gap: 10px; // VideoGrid's GAP
+}
+
+.tile {
+  position: relative; // for the overlays
+  isolation: isolate; // the overlays' layers stay inside the tile, under notices and the control bar
+  flex: none;
+  @include mixins.center;
+  overflow: hidden;
+  background-color: #1c1c1c;
+  border-radius: 14px;
+  // The speaking highlight: drawn inside the tile, so it never needs extra room.
+  box-shadow: inset 0 0 0 0 transparent;
+  transition: box-shadow 0.15s ease-out;
+
+  video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+}
+
+// Above the camera-off cover and the video.
+.speaking::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border: 3px solid #4ade80;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile {
+    transition: none;
+  }
+}
+
+// Alone in the meeting: the invite link, in place of the others.
+.waiting {
+  overflow-y: auto;
+  font-size: 0.9em;
+}
+
+.connecting {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+// Covers the video while the camera is off (it would show black).
+.cameraOff {
+  position: absolute;
+  inset: 0;
+  @include mixins.center;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 12px;
+  background-color: #1c1c1c;
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 0.95em;
+  text-align: center;
+
+  svg {
+    font-size: 1.8em;
+  }
+}
+
+// The person's name, with whether they are muted or reconnecting.
+.nameTag {
+  position: absolute;
+  z-index: 1; // above the camera-off cover
+  left: 10px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 20px);
+  padding: 4px 10px;
+  border-radius: 6px;
+  background-color: rgba(0, 0, 0, 0.55);
+  color: white;
+  font-size: 0.9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.muted {
+  display: inline-flex;
+  color: #ff6b6b;
+}
+
+.reconnecting {
+  color: #ffd666;
+}
+
+// "Host" or "Moderator" after the name.
+.role {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 0.8em;
+  background-color: rgba(255, 255, 255, 0.2);
+}
+
+// A raised hand, in the tile's top-left corner.
+.hand {
+  position: absolute;
+  z-index: 1; // above the camera-off cover
+  top: 10px;
+  left: 10px;
+  display: inline-flex;
+  padding: 6px;
+  border-radius: 999px;
+  background-color: #ffd666;
+  color: #3d2e00;
+  font-size: 1.3em;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+// A reaction rising from the bottom of the tile and fading out, over REACTION_SHOW_MS.
+.reaction {
+  position: absolute;
+  z-index: 1;
+  bottom: 44px; // just above the name tag
+  font-size: 2.2em;
+  line-height: 1;
+  pointer-events: none;
+  transform: translateX(-50%);
+  animation: rise 4s ease-out forwards;
+}
+
+@keyframes rise {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 20px) scale(0.6);
+  }
+  12% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  75% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -140px) scale(1);
+  }
+}
+
+// Without motion: the reaction appears in place and fades.
+@keyframes fade {
+  0%,
+  75% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reaction {
+    animation-name: fade;
+  }
+}
+
+.visuallyHidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

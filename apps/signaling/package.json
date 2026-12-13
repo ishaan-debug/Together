@@ -21,6 +21,7 @@
     "express": "^4.22.3",
     "express-rate-limit": "^8.7.5",
     "jose": "^6.2.19",
+    "mediasoup": "3.32.2",
     "pg": "^8.23.1",
     "socket.io": "^4.8.4"
   },

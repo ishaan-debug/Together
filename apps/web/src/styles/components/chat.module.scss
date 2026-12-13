@@ -1,0 +1,193 @@
+// The chat panel: a fixed height, the messages scroll and the message box stays at the bottom. ("div."
+// so these win over the shared .panel rules, whichever stylesheet loads first.)
+div.chat {
+  display: flex;
+  flex-direction: column;
+  height: min(560px, calc(100vh - 160px));
+  overflow: hidden;
+}
+
+.note {
+  margin: 0 0 8px;
+  font-size: 0.8em;
+  color: rgba(0, 0, 0, 0.6);
+}
+
+.messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0 -4px;
+  padding: 4px;
+  overscroll-behavior: contain;
+}
+
+.empty {
+  color: rgba(0, 0, 0, 0.55);
+  padding: 12px 0;
+}
+
+.message {
+  margin-top: 2px;
+
+  // A new sender (or a long pause) gets some space and its heading.
+  &:has(.meta) {
+    margin-top: 12px;
+  }
+
+  &:first-child {
+    margin-top: 0;
+  }
+}
+
+.meta {
+  font-size: 0.8em;
+  color: rgba(0, 0, 0, 0.6);
+  margin-bottom: 2px;
+}
+
+.name {
+  font-weight: 700;
+  color: #000;
+}
+
+.text {
+  display: inline-block;
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background-color: #f1f1f1;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+
+  a {
+    color: #0b57d0;
+    text-decoration: underline;
+  }
+}
+
+// Your own messages, on the other side.
+.mine {
+  text-align: right;
+
+  .text {
+    text-align: left;
+    background-color: #dff5e6;
+  }
+}
+
+.form {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+
+  textarea {
+    flex: 1;
+    min-width: 0;
+    resize: none;
+    font: inherit;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(0, 0, 0, 0.4);
+
+    &:disabled {
+      background-color: #f5f5f5;
+    }
+  }
+}
+
+// Undo the global button look: a plain icon button.
+.send {
+  margin: 0;
+  padding: 10px;
+  font-size: 1.2em;
+  box-shadow: none;
+  transform: none;
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+}
+
+.footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8em;
+
+  p {
+    margin: 6px 0 0;
+  }
+}
+
+.problem {
+  color: #b00020;
+}
+
+.count {
+  margin-left: auto !important;
+  color: rgba(0, 0, 0, 0.6);
+}
+
+// A new message while the chat is closed, shown above the control bar for a few seconds.
+.preview {
+  position: fixed;
+  right: 16px;
+  bottom: 130px;
+  z-index: 3;
+  width: min(calc(100vw - 32px), 320px);
+  margin: 0;
+  padding: 10px 14px;
+  text-align: left;
+  font: inherit;
+  font-size: 0.9em;
+  border-radius: 12px;
+  background-color: #fff;
+  color: #000;
+  border: 1px solid rgba(0, 0, 0, 0.6);
+  box-shadow: 5px 5px rgba(0, 0, 0, 0.6);
+  cursor: pointer;
+
+  // Two lines at most.
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+// The chat button's unread count.
+.badge {
+  min-width: 1.4em;
+  padding: 0 0.35em;
+  border-radius: 999px;
+  background-color: #d33;
+  color: #fff;
+  font-size: 0.65em;
+  font-weight: 700;
+  line-height: 1.4em;
+}
+
+.visuallyHidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  // On a phone the chat takes the screen above the control bar.
+  div.chat {
+    width: calc(100vw - 16px);
+    height: calc(100vh - 140px);
+    max-height: none;
+    bottom: 110px;
+  }
+}
