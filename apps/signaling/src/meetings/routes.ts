@@ -13,6 +13,7 @@ import { generateRoomId, isRoomId, type JoinTicket, type MeetingResponse } from 
 
 import { findById } from "../auth/routes.js";
 import { signJoinToken } from "../auth/tokens.js";
+import { serverFor } from "../cluster.js";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
 import { meetings, type Meeting } from "../db/schema.js";
@@ -127,6 +128,7 @@ export function meetingsRouter() {
         }),
         expiresIn: config.meetings.joinTokenTtlSeconds,
         name,
+        server: (await serverFor(meeting.code)).url,
       };
       res.json(body);
     }),

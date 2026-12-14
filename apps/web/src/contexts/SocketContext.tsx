@@ -1,6 +1,15 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { io, type Socket } from "socket.io-client";
 import type {
   ChatError,
@@ -29,9 +38,18 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useLocalMedia, type LocalMedia } from "@/hooks/useLocalMedia";
 import { fetchJoinTicket } from "@/lib/api";
 import { SERVER_URL } from "@/lib/config";
-import { createMediaSession, type CallState, type MediaSession } from "@/lib/mediaSession";
+import {
+  createMediaSession,
+  layerForHeight,
+  type CallState,
+  type MediaSession,
+  type VideoQuality,
+} from "@/lib/mediaSession";
 
 type SignalingSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
+
+/** For values that never change while the page is open. */
+const noChanges = () => () => {};
 
 const JOIN_TIMEOUT_MS = 10000;
 const CHAT_TIMEOUT_MS = 10000;
@@ -39,29 +57,58 @@ const CHAT_TIMEOUT_MS = 10000;
 export const REACTION_SHOW_MS = 4000;
 // After a reconnect, if rejoining fails because the server is busy or unreachable, try again this soon.
 const REJOIN_RETRY_MS = 3000;
+// Cut off from the server this long while in a meeting: ask for a new ticket, in case that server
+// stopped and the meeting is being moved to another.
+const SERVER_LOST_MS = 8000;
 
-// One connection per tab, created on first use in the browser (never during static rendering).
+// One connection per tab, created on first use in the browser (never during static rendering), to the
+// server holding the meeting (each join ticket names it; before the first, the default server).
 // Socket.IO reconnects by itself after a drop; the provider then rejoins the room (see onConnect).
+// A new connection is not opened until the provider has put its listeners on it, so nothing is missed.
 let socket: SignalingSocket | null = null;
+let socketUrl = SERVER_URL;
+/** Connections that have connected before: only reconnects need a rejoin (a first join is already queued). */
+const connectedBefore = new WeakSet<SignalingSocket>();
+
+function openSocket(url: string) {
+  const s: SignalingSocket = io(url, { autoConnect: false });
+  // The server turned the connection away (too many from this network address). Socket.IO does not
+  // try again by itself after that, so wait and try again.
+  s.on("connect_error", () => {
+    if (!s.active) setTimeout(() => socket === s && s.connect(), REJOIN_RETRY_MS);
+  });
+  return s;
+}
+
 function getSocket() {
-  if (!socket) {
-    const s = io(SERVER_URL);
-    // The server turned the connection away (too many from this network address). Socket.IO does not
-    // try again by itself after that, so wait and try again.
-    s.on("connect_error", () => {
-      if (!s.active) setTimeout(() => s.connect(), REJOIN_RETRY_MS);
-    });
-    socket = s;
-  }
+  socket ??= openSocket(socketUrl);
   return socket;
+}
+
+/**
+ * Moves to another server's connection, leaving the old one. True if it changed: the provider must
+ * then listen on the new one, which connects once it does.
+ */
+function switchServer(url: string): boolean {
+  if (url === socketUrl && socket) return false;
+  const old = socket;
+  socketUrl = url;
+  socket = openSocket(url);
+  if (old) {
+    // Whatever meeting we were in there, we are not any more. (If that server stopped, this goes nowhere.)
+    if (old.connected) old.emit("leaveRoom");
+    old.disconnect();
+  }
+  return true;
 }
 
 /**
  * Why joining failed: the server's JoinError, or before that, while asking for a join token:
  * "not-found" (no such meeting), "rate-limited" (too many attempts), "offline" (no answer). Or, after
- * waiting to be let in: "denied" (a host or moderator turned you away).
+ * waiting to be let in: "denied" (a host or moderator turned you away). "moved" is handled by asking
+ * again, so the page never shows it.
  */
-export type RoomError = JoinError | "not-found" | "rate-limited" | "offline" | "denied";
+export type RoomError = Exclude<JoinError, "moved"> | "not-found" | "rate-limited" | "offline" | "denied";
 
 export type RoomState =
   | { status: "idle" }
@@ -89,6 +136,8 @@ function selfChangeText(change: SelfChange, role: Role): string {
   const by = change.by;
   if (change.kind === "muted") return `${by ?? "Someone"} muted you`;
   if (change.kind === "hand-lowered") return `${by ?? "Someone"} lowered your hand`;
+  if (change.kind === "share-stopped") return `${by ?? "Someone"} stopped your presentation`;
+  if (change.kind === "share-taken") return `${by ?? "Someone else"} is presenting now, so yours stopped`;
   const now = role === "host" ? "the host" : role === "moderator" ? "a moderator" : "a participant";
   return by ? `${by} made you ${now}` : `You're now ${now}`;
 }
@@ -124,6 +173,25 @@ type SocketContextValue = {
   peers: Participant[];
   /** Everyone else's media, by participant ID, once it arrives; the room page shows each in a tile. */
   remoteStreams: Map<ParticipantId, MediaStream>;
+  /** Screens being shared by others, by presenter (one at a time), once they arrive. */
+  remoteScreens: Map<ParticipantId, MediaStream>;
+  /** The screen you are sharing, while you are; shown to you as a placeholder, not played back. */
+  screen: MediaStream | null;
+  /** Whether this browser can share its screen (phones and tablets can't). */
+  canShareScreen: boolean;
+  /** Pick a screen, window or tab and share it, taking over from anyone presenting. Resolves to why not, or null. */
+  startShare: () => Promise<string | null>;
+  /** Stop sharing your screen. */
+  stopShare: () => void;
+  /** Stop someone else's share (host and moderators). */
+  stopShareOf: (id: ParticipantId) => Promise<ModerateError | null>;
+  /** People whose video isn't reaching you because your connection can't carry it (audio only aside). */
+  videoPaused: Set<ParticipantId>;
+  /** Whether you receive no one's camera, to save bandwidth (screens and everyone's sound still come). */
+  audioOnly: boolean;
+  setAudioOnly: (on: boolean) => void;
+  /** How tall the tiles are now (CSS pixels), so each camera is received in the size that suits it. */
+  setTileHeight: (height: number) => void;
   /** Whoever spoke last, you included, while they are in the room; null before anyone has. */
   activeSpeaker: ParticipantId | null;
   /** The call's media connection, while there is one: "reconnecting" while a broken network path is repaired. */
@@ -193,10 +261,19 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const stream = media.stream;
   const [room, setRoom] = useState<RoomState>({ status: "idle" });
   const [serverOnline, setServerOnline] = useState(true);
+  /** Changes when the page moves to another server's connection, so the listeners move with it. */
+  const [socketVersion, setSocketVersion] = useState(0);
   const [self, setSelf] = useState<Participant | null>(null);
   const [peers, setPeers] = useState<Participant[]>([]);
   /** Everyone else's media, by participant, as it arrives from the media server. */
   const [remoteStreams, setRemoteStreams] = useState<Map<ParticipantId, MediaStream>>(() => new Map());
+  const [remoteScreens, setRemoteScreens] = useState<Map<ParticipantId, MediaStream>>(() => new Map());
+  const [screen, setScreen] = useState<MediaStream | null>(null);
+  const [videoPaused, setVideoPaused] = useState<Set<ParticipantId>>(() => new Set());
+  const [audioOnly, setAudioOnlyState] = useState(false);
+  /** What we ask of the cameras we receive; a new call starts with it too. */
+  const qualityRef = useRef<VideoQuality>({ layer: 1, audioOnly: false });
+  const screenRef = useRef<MediaStream | null>(null);
   const [callState, setCallState] = useState<CallState | null>(null);
   const [callError, setCallError] = useState<string | null>(null);
   const [lastLeft, setLastLeft] = useState<Departure | null>(null);
@@ -255,13 +332,24 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     if (roomRef.current) getSocket().emit("updateMedia", mediaStateRef.current);
   }, [media.audioEnabled, media.videoEnabled]);
 
+  /** Ends our screen capture (the browser's "sharing" indicator goes); the session is told separately. */
+  const endCapture = useCallback(() => {
+    for (const track of screenRef.current?.getTracks() ?? []) track.stop();
+    screenRef.current = null;
+    setScreen(null);
+  }, []);
+
   const closeSession = useCallback(() => {
     sessionRef.current?.session.destroy();
     sessionRef.current = null;
+    // A share belongs to the call: a new call (another server, or leaving) does not carry it over.
+    endCapture();
     setRemoteStreams(new Map());
+    setRemoteScreens(new Map());
+    setVideoPaused(new Set());
     setCallState(null);
     setCallError(null);
-  }, []);
+  }, [endCapture]);
 
   /** Starts sending and receiving through the media server, replacing any earlier session. */
   const startSession = useCallback(
@@ -273,12 +361,18 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         router: result.router,
         rtc: result.rtc,
         stream: mediaStream,
-        onStreams: (streams) => {
-          if (isCurrent()) setRemoteStreams(streams);
+        onStreams: (streams, screens) => {
+          if (!isCurrent()) return;
+          setRemoteStreams(streams);
+          setRemoteScreens(screens);
         },
         onStateChange: (state) => {
           if (isCurrent()) setCallState(state);
         },
+        onVideoPaused: (people) => {
+          if (isCurrent()) setVideoPaused(people);
+        },
+        quality: qualityRef.current,
         onError: (error) => {
           console.error("Call failed:", error, error.cause ?? "");
           if (isCurrent()) setCallError(error.message);
@@ -338,34 +432,46 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const sendJoin = useCallback(
     async (id: RoomId, onFailure: (error: RoomError, limit?: number) => void) => {
       const attempt = joinAttemptRef.current;
-      const ticket = await fetchJoinTicket(callApi, id);
-      // Left, or started another join, while the token was on its way.
-      if (attempt !== joinAttemptRef.current) return;
-      if (!ticket.ok) {
-        const { error } = ticket.error;
-        return onFailure(
-          error === "meeting-not-found" ? "not-found" : error === "too-many-attempts" ? "rate-limited" : "offline",
-        );
-      }
-      const resume = resumeRef.current?.roomId === id ? resumeRef.current.token : undefined;
-      getSocket()
-        .timeout(JOIN_TIMEOUT_MS)
-        .emit(
-          "joinRoom",
-          { roomId: id, token: ticket.data.token, resume, media: mediaStateRef.current },
-          (err, result) => {
-            if (attempt !== joinAttemptRef.current) return;
-            if (err) return onFailure("offline");
-            if (!result.ok) return onFailure(result.error, result.limit);
-            if (result.ok === "waiting") {
-              // The answer comes later, as admitted, denied or waitingReset.
-              waitingRef.current = id;
-              setRoom({ status: "waiting", id });
-              return;
-            }
-            applyJoin(id, result);
-          },
-        );
+      // A second try, if the meeting moved to another server between the ticket and the join.
+      const tryJoin = async (moved: boolean): Promise<void> => {
+        const ticket = await fetchJoinTicket(callApi, id);
+        // Left, or started another join, while the token was on its way.
+        if (attempt !== joinAttemptRef.current) return;
+        if (!ticket.ok) {
+          const { error } = ticket.error;
+          return onFailure(
+            error === "meeting-not-found" ? "not-found" : error === "too-many-attempts" ? "rate-limited" : "offline",
+          );
+        }
+        // The meeting is on another server (or this page's server stopped and it moved): go there. A
+        // resume token only means something to the server that gave it.
+        if (switchServer(ticket.data.server)) {
+          resumeRef.current = null;
+          setSocketVersion((v) => v + 1);
+        }
+        const resume = resumeRef.current?.roomId === id ? resumeRef.current.token : undefined;
+        getSocket()
+          .timeout(JOIN_TIMEOUT_MS)
+          .emit(
+            "joinRoom",
+            { roomId: id, token: ticket.data.token, resume, media: mediaStateRef.current },
+            (err, result) => {
+              if (attempt !== joinAttemptRef.current) return;
+              if (err) return onFailure("offline");
+              // It moved between the ticket and the join: a new ticket names its server. Once only.
+              if (!result.ok && result.error === "moved" && !moved) return void tryJoin(true);
+              if (!result.ok) return onFailure(result.error === "moved" ? "offline" : result.error, result.limit);
+              if (result.ok === "waiting") {
+                // The answer comes later, as admitted, denied or waitingReset.
+                waitingRef.current = id;
+                setRoom({ status: "waiting", id });
+                return;
+              }
+              applyJoin(id, result);
+            },
+          );
+      };
+      await tryJoin(false);
     },
     [applyJoin, callApi],
   );
@@ -373,6 +479,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const s = getSocket();
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let lostTimer: ReturnType<typeof setTimeout> | undefined;
     const onPeerJoined = (participant: Participant) => {
       // Their microphone and camera follow as producerAdded.
       if (!roomRef.current) return;
@@ -391,12 +498,17 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     };
     const onParticipantUpdated = (participant: Participant) => {
       if (!roomRef.current) return;
+      // About us: the server's view of our connection changed.
+      if (participant.id === selfRef.current?.id) return setSelf(participant);
       const before = peersRef.current.find((p) => p.id === participant.id);
       if (before && before.hand === null && participant.hand !== null) setLastHand({ name: participant.name });
       setPeers((current) => current.map((p) => (p.id === participant.id ? participant : p)));
     };
     const onProducerAdded = (producer: ProducerInfo) => {
       if (roomRef.current) sessionRef.current?.session.addProducer(producer);
+    };
+    const onConsumerLayers = ({ consumerId, layer }: { consumerId: string; layer: number | null }) => {
+      sessionRef.current?.session.layersChanged(consumerId, layer);
     };
     const onConsumerClosed = ({ consumerId }: { consumerId: string }) => {
       sessionRef.current?.session.removeConsumer(consumerId);
@@ -414,6 +526,11 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         // send the old "microphone on" and undo the mute.
         mediaStateRef.current = { ...mediaStateRef.current, audio: false };
         setAudioRef.current(false);
+      }
+      // The server has closed our share already: stop capturing.
+      if (change.kind === "share-stopped" || change.kind === "share-taken") {
+        sessionRef.current?.session.stopShare(false);
+        endCapture();
       }
       setLastModeration({ text: selfChangeText(change, updated.role) });
     };
@@ -490,10 +607,35 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       });
     };
     const onConnect = () => {
+      clearTimeout(lostTimer);
       setServerOnline(true);
-      rejoin();
+      if (connectedBefore.has(s)) rejoin();
+      connectedBefore.add(s);
     };
-    const onDisconnect = () => setServerOnline(false);
+    // Still cut off after a while: the server may have stopped, and its meetings move to another one
+    // once it is missed. Ask for a ticket again, which names wherever the meeting is now.
+    const recover = () => {
+      const id = roomRef.current ?? waitingRef.current;
+      if (!id || s.connected || s !== getSocket()) return;
+      void sendJoin(id, (error, limit) => {
+        if ((roomRef.current ?? waitingRef.current) !== id) return;
+        if (error === "offline" || error === "rate-limited" || error === "too-fast") {
+          lostTimer = setTimeout(recover, REJOIN_RETRY_MS);
+          return;
+        }
+        roomRef.current = null;
+        waitingRef.current = null;
+        closeSession();
+        setChat([]);
+        setWaiting([]);
+        setRoom({ status: "error", id, error, limit });
+      });
+    };
+    const onDisconnect = () => {
+      setServerOnline(false);
+      clearTimeout(lostTimer);
+      lostTimer = setTimeout(recover, SERVER_LOST_MS);
+    };
     // Closing or reloading the page: leave now, so the other person is told at once rather than after
     // the reconnect grace period.
     const onPageHide = () => {
@@ -505,6 +647,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     s.on("participantUpdated", onParticipantUpdated);
     s.on("producerAdded", onProducerAdded);
     s.on("consumerClosed", onConsumerClosed);
+    s.on("consumerLayers", onConsumerLayers);
     s.on("activeSpeaker", onActiveSpeaker);
     s.on("chatMessage", onChatMessage);
     s.on("reaction", onReaction);
@@ -519,13 +662,18 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     s.on("connect", onConnect);
     s.on("disconnect", onDisconnect);
     window.addEventListener("pagehide", onPageHide);
+    // Listening now: a new connection may open. (A page moving servers is already offline until it does.)
+    if (!s.active) s.connect();
+    else setServerOnline(s.connected);
     return () => {
       clearTimeout(retryTimer);
+      clearTimeout(lostTimer);
       s.off("peerJoined", onPeerJoined);
       s.off("peerLeft", onPeerLeft);
       s.off("participantUpdated", onParticipantUpdated);
       s.off("producerAdded", onProducerAdded);
       s.off("consumerClosed", onConsumerClosed);
+      s.off("consumerLayers", onConsumerLayers);
       s.off("activeSpeaker", onActiveSpeaker);
       s.off("chatMessage", onChatMessage);
       s.off("reaction", onReaction);
@@ -541,7 +689,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       s.off("disconnect", onDisconnect);
       window.removeEventListener("pagehide", onPageHide);
     };
-  }, [applyJoin, closeSession, sendJoin]);
+  }, [applyJoin, closeSession, endCapture, sendJoin, socketVersion]);
 
   const joinRoom = useCallback(
     (id: RoomId) => {
@@ -585,7 +733,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         | "lockRoom"
         | "setWaitingRoom"
         | "admitParticipant"
-        | "denyParticipant",
+        | "denyParticipant"
+        | "stopShare",
     >(
       event: E,
       payload: Parameters<ClientToServerEvents[E]>[0],
@@ -614,6 +763,77 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const setWaitingRoom = useCallback((on: boolean) => moderate("setWaitingRoom", { on }), [moderate]);
   const admitParticipant = useCallback((id: string) => moderate("admitParticipant", { id }), [moderate]);
   const denyParticipant = useCallback((id: string) => moderate("denyParticipant", { id }), [moderate]);
+  const stopShareOf = useCallback((id: ParticipantId) => moderate("stopShare", { id }), [moderate]);
+
+  const applyQuality = useCallback((next: VideoQuality) => {
+    const current = qualityRef.current;
+    if (next.layer === current.layer && next.audioOnly === current.audioOnly) return;
+    qualityRef.current = next;
+    sessionRef.current?.session.setVideoQuality(next);
+  }, []);
+  const setAudioOnly = useCallback(
+    (on: boolean) => {
+      setAudioOnlyState(on);
+      applyQuality({ ...qualityRef.current, audioOnly: on });
+    },
+    [applyQuality],
+  );
+  const setTileHeight = useCallback(
+    (height: number) => applyQuality({ ...qualityRef.current, layer: layerForHeight(height) }),
+    [applyQuality],
+  );
+
+  const stopShare = useCallback(() => {
+    sessionRef.current?.session.stopShare(true);
+    endCapture();
+  }, [endCapture]);
+
+  const startShare = useCallback(async (): Promise<string | null> => {
+    const session = sessionRef.current?.session;
+    if (!roomRef.current || !session) return "You're not in a call right now.";
+    let capture: MediaStream;
+    try {
+      // Chrome and Edge offer to share a tab's sound too; other browsers share the picture only.
+      capture = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+    } catch (error) {
+      // Cancelled in the browser's picker: nothing to say.
+      if (error instanceof DOMException && error.name === "NotAllowedError") return null;
+      console.warn("Could not capture the screen:", error);
+      return "Your browser couldn't share the screen.";
+    }
+    // Left the call, or the call was replaced, while the picker was open.
+    if (sessionRef.current?.session !== session) {
+      for (const track of capture.getTracks()) track.stop();
+      return null;
+    }
+    const [video] = capture.getVideoTracks();
+    // Text and lines stay sharp: lower the frame rate rather than the resolution when bandwidth is short.
+    if (video) video.contentHint = "detail";
+    // The browser's own "Stop sharing" button ends the track.
+    video?.addEventListener("ended", () => {
+      if (screenRef.current === capture) stopShare();
+    });
+    const previous = screenRef.current;
+    screenRef.current = capture;
+    setScreen(capture);
+    for (const track of previous?.getTracks() ?? []) track.stop();
+    try {
+      await session.shareScreen(capture);
+      return null;
+    } catch (error) {
+      console.warn("Could not share the screen:", error);
+      if (screenRef.current === capture) stopShare();
+      return "Couldn't start sharing. Try again.";
+    }
+  }, [stopShare]);
+
+  // getDisplayMedia exists only where screens can be shared (desktop browsers). False while rendering
+  // on the server, so the first render in the browser matches it.
+  const canShareScreen = useSyncExternalStore(
+    noChanges,
+    () => typeof navigator.mediaDevices?.getDisplayMedia === "function",
+    () => false,
+  );
 
   const react = useCallback((emoji: Reaction) => {
     const s = getSocket();
@@ -672,6 +892,16 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         self,
         peers,
         remoteStreams,
+        remoteScreens,
+        screen,
+        canShareScreen,
+        startShare,
+        stopShare,
+        stopShareOf,
+        videoPaused,
+        audioOnly,
+        setAudioOnly,
+        setTileHeight,
         activeSpeaker,
         callState,
         callError,

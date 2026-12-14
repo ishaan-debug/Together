@@ -55,6 +55,11 @@
   .handUp {
     background-color: #ffd666;
   }
+
+  // You are presenting your screen.
+  .sharing {
+    background-color: #7dd3fc;
+  }
 }
 
 @supports (backdrop-filter: blur(12px)) {

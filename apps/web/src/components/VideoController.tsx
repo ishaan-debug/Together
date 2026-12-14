@@ -8,6 +8,7 @@ import {
   Hand,
   Microphone,
   MicrophoneSlash,
+  MonitorArrowUp,
   PhoneDisconnect,
   Smiley,
   Users,
@@ -26,12 +27,48 @@ import classes from "@/styles/components/videoController.module.scss";
 
 type Panel = "settings" | "people" | "chat" | "reactions";
 
+/** How long your connection must stay poor before audio only is suggested. */
+const AUDIO_ONLY_HINT_MS = 10_000;
+
 /** How long a new message shows above the control bar while the chat is closed. */
 const PREVIEW_MS = 5000;
 
 /** The call's control bar: microphone, camera, people, chat, reactions and hand, device settings and hang up. */
 const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDivElement | null> }) => {
-  const { hangUp, media, peers, chat, self, waiting } = useSocketContext();
+  const {
+    hangUp,
+    media,
+    peers,
+    chat,
+    self,
+    waiting,
+    screen,
+    canShareScreen,
+    startShare,
+    stopShare,
+    audioOnly,
+    setAudioOnly,
+  } = useSocketContext();
+  // A poor connection for a while: suggest audio only, once (until the connection recovers).
+  const [suggestAudioOnly, setSuggestAudioOnly] = useState(false);
+  const poor = self?.network === "poor" && !audioOnly;
+  useEffect(() => {
+    if (!poor) return;
+    const timer = setTimeout(() => setSuggestAudioOnly(true), AUDIO_ONLY_HINT_MS);
+    return () => {
+      clearTimeout(timer);
+      setSuggestAudioOnly(false);
+    };
+  }, [poor]);
+  // Why the last attempt to share failed, shown above the bar until the next attempt.
+  const [shareError, setShareError] = useState<string | null>(null);
+  const sharing = screen !== null;
+  const toggleShare = () => {
+    setShareError(null);
+    if (sharing) return stopShare();
+    // Someone else may be presenting: starting takes over (they are told).
+    void startShare().then(setShareError);
+  };
   const handUp = self?.hand != null;
   const { width } = useWindowDimensions();
   // One panel at a time: they open in the same place.
@@ -100,6 +137,25 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
         >
           {videoEnabled ? <VideoCamera weight="bold" /> : <VideoCameraSlash weight="bold" />}
         </button>
+        {/* Phones and tablets cannot share their screen: the button is left out, keeping the bar short. */}
+        {canShareScreen && (
+          <button
+            className={sharing ? classes.sharing : undefined}
+            aria-label={sharing ? "Stop presenting" : "Present your screen"}
+            aria-pressed={sharing}
+            title={
+              sharing
+                ? "Stop presenting"
+                : peers.some((p) => p.presenting)
+                  ? "Present your screen instead"
+                  : "Present your screen"
+            }
+            onClick={toggleShare}
+            data-testid="share-button"
+          >
+            <MonitorArrowUp weight={sharing ? "fill" : "bold"} />
+          </button>
+        )}
         <button
           className={classes.people}
           aria-label={waiting.length > 0 ? `People (${count}, ${waiting.length} asking to join)` : `People (${count})`}
@@ -164,7 +220,22 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
       {/* Always there, so screen readers read out each preview as it appears. Clicking one opens the chat
           (or, for someone asking to join, the list of people, to let them in). */}
       <div role="status">
-        {waiting.length > 0 && panel !== "people" ? (
+        {shareError ? (
+          <button className={chatClasses.preview} data-testid="share-error" onClick={() => setShareError(null)}>
+            {shareError}
+          </button>
+        ) : suggestAudioOnly ? (
+          <button
+            className={chatClasses.preview}
+            data-testid="audio-only-hint"
+            onClick={() => {
+              setAudioOnly(true);
+              setSuggestAudioOnly(false);
+            }}
+          >
+            <strong>Your connection is poor.</strong> Switch to audio only
+          </button>
+        ) : waiting.length > 0 && panel !== "people" ? (
           <button className={chatClasses.preview} data-testid="waiting-prompt" onClick={() => open("people")}>
             <strong>
               {waiting.length === 1 ? `${waiting[0].name} is` : `${waiting.length} people are`} asking to join.

@@ -1,6 +1,6 @@
 // Runtime configuration, read once from environment variables at startup.
 
-import { availableParallelism } from "node:os";
+import { availableParallelism, hostname } from "node:os";
 import { isIP } from "node:net";
 
 const isProduction = process.env.NODE_ENV === "production";
@@ -82,6 +82,42 @@ function parseDatabaseUrl(raw: string | undefined): string {
   return raw;
 }
 
+// --- Several signaling servers (cluster.ts). In development, the Redis from compose.yaml and one server.
+
+const DEV_REDIS_URL = "redis://localhost:6379";
+
+function parseRedisUrl(raw: string | undefined): string {
+  if (!raw) {
+    if (isProduction)
+      throw new Error("REDIS_URL is not set: the server needs Redis to know which server holds each meeting");
+    return DEV_REDIS_URL;
+  }
+  if (!/^rediss?:\/\//.test(raw)) throw new Error("Invalid REDIS_URL: expected redis://… or rediss://…");
+  return raw;
+}
+
+const port = parsePort(process.env.PORT, 5000);
+
+/** Where browsers reach this server's Socket.IO, told to them with each join ticket. */
+function parsePublicUrl(raw: string | undefined): string {
+  if (!raw) {
+    if (isProduction)
+      throw new Error(
+        "SIGNALING_PUBLIC_URL is not set: browsers need this server's own address (e.g. https://signal-1.example.com)",
+      );
+    return `http://localhost:${port}`;
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`Invalid SIGNALING_PUBLIC_URL "${raw}": expected http(s)://…`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:")
+    throw new Error(`Invalid SIGNALING_PUBLIC_URL "${raw}": expected http(s)://…`);
+  return raw.replace(/\/$/, "");
+}
+
 // In development, a fixed secret so sign-ins survive restarts. Production must set its own.
 const DEV_JWT_SECRET = "together-dev-jwt-secret-do-not-use-in-production";
 
@@ -126,7 +162,7 @@ if (isProduction && corsOrigin === "*") {
 }
 
 export const config = {
-  port: parsePort(process.env.PORT, 5000),
+  port,
   corsOrigin,
   databaseUrl: parseDatabaseUrl(process.env.DATABASE_URL),
   auth: {
@@ -170,19 +206,26 @@ export const config = {
   reconnectGraceMs: parseSeconds("RECONNECT_GRACE_SECONDS", 15, 1) * 1000,
   /**
    * The most people in one meeting, counting anyone whose place is kept while they reconnect. Each
-   * person receives everyone else's video at full quality (until simulcast, roadmap 3.3), so each
+   * person receives everyone else's camera, in the size their tiles need (simulcast), so each
    * browser's download and decoding limit this, not the server.
    */
   maxRoomSize: parseCount("MAX_ROOM_SIZE", 10, 2),
   /**
    * The most people in meetings on this server at once, across every room, counting anyone whose place
    * is kept while they reconnect (people in waiting rooms get no media and are not counted). Set it
-   * from what the server can carry: each person sends at most maxIncomingBitrate (1.5 Mbit/s) and,
-   * until simulcast, receives everyone else's video, so a full room of n costs about n × 1.5 Mbit/s in
-   * and n × (n − 1) × 1.5 Mbit/s out. The default, 50, is five full rooms of 10: about 75 in and 675
-   * out, which leaves headroom on a 1 Gbit/s link.
+   * from what the server can carry: each person sends at most maxIncomingBitrate (1.5 Mbit/s; their
+   * camera in three sizes is about 1.3) and receives everyone else's camera in one size, at most about
+   * 1 Mbit/s each (the largest, for big tiles) and about 0.35 for the smaller tiles of a full grid. So a
+   * room of n costs about n × 1.5 Mbit/s in and at most n × (n − 1) × 1 Mbit/s out. The default, 50, is
+   * five full rooms of 10: about 75 in and at most 450 out, which leaves headroom on a 1 Gbit/s link.
    */
   maxServerUsers: parseCount("MAX_SERVER_USERS", 50, 2),
+  cluster: {
+    redisUrl: parseRedisUrl(process.env.REDIS_URL),
+    /** Unique among the servers sharing one Redis. Stable across restarts, so a restart takes its meetings back. */
+    serverId: process.env.SERVER_ID?.trim() || `${hostname()}:${port}`,
+    publicUrl: parsePublicUrl(process.env.SIGNALING_PUBLIC_URL),
+  },
   media: {
     /**
      * mediasoup worker processes; each uses at most one CPU core, and rooms are spread across them.
@@ -196,6 +239,11 @@ export const config = {
     port: mediaPort,
     /** The most each person may send, in bits per second (audio and video together). */
     maxIncomingBitrate: parseCount("MEDIASOUP_MAX_INCOMING_BITRATE", 1_500_000, 100_000),
+    /**
+     * Added to that while someone shares their screen, for the share (picture and sound), in bits per
+     * second. One person shares at a time, so a room of n costs up to this × (n − 1) more going out.
+     */
+    screenBitrate: parseCount("MEDIASOUP_SCREEN_BITRATE", 1_500_000, 100_000),
   },
   ice: {
     stunUrls: parseUrls("STUN_URLS", /^stuns?:/, ["stun:stun.l.google.com:19302"]),

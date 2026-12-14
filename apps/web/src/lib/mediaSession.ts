@@ -9,13 +9,22 @@
 // in place with an ICE restart, asked for from the server. Only if nothing works for a while does the
 // call end. A dropped signaling connection does not stop the media: transports keep running, and
 // after rejoining the page calls sync() to catch up with what changed meanwhile.
+//
+// The camera is sent in SIMULCAST_LAYERS sizes at once (simulcast). For each camera received, the page
+// says which size it needs (setVideoQuality, from how big the tiles are) or none (audio only); the
+// server sends that or, when the connection can't carry it, a smaller one or none, and says so
+// (layersChanged), so a tile can show its video as paused.
+//
+// A shared screen is sent on the same transport as more producers ("screen", and "screen-audio" for a
+// shared tab's sound), and received apart from people's cameras, one stream per presenter.
 
 import { Device } from "mediasoup-client";
 import type { types } from "mediasoup-client";
 import type { Socket } from "socket.io-client";
+import { SIMULCAST_LAYERS } from "@together/shared";
 import type {
   ClientToServerEvents,
-  MediaKind,
+  MediaSource,
   MediasoupObject,
   ParticipantId,
   ProducerInfo,
@@ -53,12 +62,42 @@ export type MediaSessionOptions = {
   rtc: RtcConfig;
   /** Local camera and microphone to send. */
   stream: MediaStream;
-  /** Everyone's media as it now stands, one stream per person; called on every change. */
-  onStreams: (streams: Map<ParticipantId, MediaStream>) => void;
+  /**
+   * Everyone's media as it now stands: microphone and camera, one stream per person, and shared screens
+   * (picture and sound), one stream per presenter. Called on every change.
+   */
+  onStreams: (people: Map<ParticipantId, MediaStream>, screens: Map<ParticipantId, MediaStream>) => void;
   onStateChange: (state: CallState) => void;
+  /**
+   * The people whose camera we should be receiving but whose video isn't arriving, because our
+   * connection can't carry even its smallest size. Not those switched off by audio only.
+   */
+  onVideoPaused: (people: Set<ParticipantId>) => void;
+  /** The camera size to ask for, and audio only, until setVideoQuality changes them. */
+  quality: VideoQuality;
   /** Called at most once: the call cannot go on. The session is closed by then. */
   onError: (error: Error) => void;
 };
+
+/** What the page wants of the cameras it receives: a size (simulcast layer), or none at all. */
+export type VideoQuality = { layer: number; audioOnly: boolean };
+
+/**
+ * The camera sizes sent at once, smallest first: a quarter, half and full size of what the camera gives
+ * (720p asked for: 180p, 360p, 720p). Together they stay under the server's sending limit (1.5 Mbit/s).
+ */
+const SIMULCAST_ENCODINGS: RTCRtpEncodingParameters[] = [
+  { scaleResolutionDownBy: 4, maxBitrate: 100_000 },
+  { scaleResolutionDownBy: 2, maxBitrate: 300_000 },
+  { scaleResolutionDownBy: 1, maxBitrate: 900_000 },
+];
+if (SIMULCAST_ENCODINGS.length !== SIMULCAST_LAYERS) throw new Error("SIMULCAST_ENCODINGS must match SIMULCAST_LAYERS");
+
+/** The camera size that suits a tile this many CSS pixels high on this screen. */
+export function layerForHeight(cssHeight: number): number {
+  const pixels = cssHeight * (typeof window === "undefined" ? 1 : window.devicePixelRatio || 1);
+  return pixels <= 200 ? 0 : pixels <= 400 ? 1 : SIMULCAST_LAYERS - 1;
+}
 
 export type MediaSession = {
   /** Connects to the server, sends the local media and receives `producers`. */
@@ -81,6 +120,20 @@ export type MediaSession = {
   sync: (producers: ProducerInfo[], rtc: RtcConfig) => void;
   /** Send a different camera or microphone (after a device switch) without reconnecting. */
   replaceTracks: (stream: MediaStream) => void;
+  /**
+   * Start sending a captured screen (its video, and its audio track if it has one), replacing any
+   * share of ours. Throws if the call is not set up yet or the server refused it.
+   */
+  shareScreen: (screen: MediaStream) => Promise<void>;
+  /**
+   * Stop sending our screen. `tellServer`: false when the server already closed it (someone took over,
+   * or a host stopped it).
+   */
+  stopShare: (tellServer: boolean) => void;
+  /** Change the camera size asked for, or switch audio only on or off, for every camera received. */
+  setVideoQuality: (quality: VideoQuality) => void;
+  /** The server says which size of a camera is arriving (null: none). */
+  layersChanged: (consumerId: string, layer: number | null) => void;
   /** Close everything. Safe to call more than once; no callbacks run afterwards. */
   destroy: () => void;
 };
@@ -88,7 +141,15 @@ export type MediaSession = {
 /** A media request the server answered with an error, or did not answer. */
 class RequestError extends Error {}
 
-type MediaRequest = "createTransport" | "connectTransport" | "produce" | "consume" | "resumeConsumer" | "restartIce";
+type MediaRequest =
+  | "createTransport"
+  | "connectTransport"
+  | "produce"
+  | "consume"
+  | "resumeConsumer"
+  | "restartIce"
+  | "closeProducer"
+  | "setConsumerLayer";
 /** What the server answers a media request with. */
 type ReplyTo<E extends MediaRequest> = Parameters<Parameters<ClientToServerEvents[E]>[1]>[0];
 
@@ -109,8 +170,14 @@ export function createMediaSession({
   stream,
   onStreams,
   onStateChange,
+  onVideoPaused,
+  quality: initialQuality,
   onError,
 }: MediaSessionOptions): MediaSession {
+  let quality = initialQuality;
+  /** For each camera received: the size last asked for (null: off), and the size arriving (null: none). */
+  const asked = new Map<string, number | null>();
+  const arriving = new Map<string, number | null>();
   let closed = false;
   let rtc = initialRtc;
   let started = false;
@@ -122,9 +189,9 @@ export function createMediaSession({
     send: { everConnected: false, state: "new" },
     recv: { everConnected: false, state: "new" },
   };
-  const producers = new Map<MediaKind, types.Producer>();
+  const producers = new Map<MediaSource, types.Producer>();
   /** By consumer ID. */
-  const consumers = new Map<string, { consumer: types.Consumer; participantId: ParticipantId }>();
+  const consumers = new Map<string, { consumer: types.Consumer; participantId: ParticipantId; source: MediaSource }>();
   /** Producers being received or about to be, so each is consumed once. */
   const wanted = new Set<string>();
   /** Producers announced while still setting up, to receive once the receive transport exists. */
@@ -167,14 +234,18 @@ export function createMediaSession({
     onError(error);
   };
 
-  /** Everyone's tracks, one stream per person, once the receiving connection is up. */
+  /** Everyone's tracks, one stream per person and one per shared screen, once receiving is up. */
   const publishStreams = () => {
     if (closed || !watches.recv.everConnected) return;
-    const tracks = new Map<ParticipantId, MediaStreamTrack[]>();
-    for (const { consumer, participantId } of consumers.values()) {
-      tracks.set(participantId, [...(tracks.get(participantId) ?? []), consumer.track]);
+    const people = new Map<ParticipantId, MediaStreamTrack[]>();
+    const screens = new Map<ParticipantId, MediaStreamTrack[]>();
+    for (const { consumer, participantId, source } of consumers.values()) {
+      const into = source === "screen" || source === "screen-audio" ? screens : people;
+      into.set(participantId, [...(into.get(participantId) ?? []), consumer.track]);
     }
-    onStreams(new Map([...tracks].map(([id, list]) => [id, new MediaStream(list)])));
+    const asStreams = (tracks: Map<ParticipantId, MediaStreamTrack[]>) =>
+      new Map([...tracks].map(([id, list]) => [id, new MediaStream(list)]));
+    onStreams(asStreams(people), asStreams(screens));
   };
 
   // --- Connection state and repair ---------------------------------------------------------------
@@ -292,9 +363,11 @@ export function createMediaSession({
         rtpParameters: info.rtpParameters as types.RtpParameters,
       });
       if (closed || !wanted.has(producerId)) return consumer.close();
-      consumers.set(consumer.id, { consumer, participantId: info.participantId });
-      // The server starts it paused so the first video frame comes once we are ready for it.
-      await request("resumeConsumer", { consumerId: consumer.id });
+      consumers.set(consumer.id, { consumer, participantId: info.participantId, source: info.source });
+      // The server starts it paused so the first video frame comes once we are ready for it. A camera
+      // is started by asking for its size instead (or left paused, for audio only).
+      if (info.source === "camera") await askSize(consumer.id);
+      else await request("resumeConsumer", { consumerId: consumer.id });
       publishStreams();
     } catch (error) {
       // Usually the sender left or replaced it meanwhile; sync() after a rejoin catches anything missed.
@@ -303,32 +376,85 @@ export function createMediaSession({
     }
   };
 
-  const dropConsumers = (keep: (entry: { consumer: types.Consumer; participantId: ParticipantId }) => boolean) => {
+  /** The size we want of a camera now: null for audio only. */
+  const wantedSize = () => (quality.audioOnly ? null : quality.layer);
+
+  /** Asks the server for a camera's size, if it differs from what was asked last. */
+  const askSize = async (consumerId: string) => {
+    const layer = wantedSize();
+    if (asked.has(consumerId) && asked.get(consumerId) === layer) return;
+    asked.set(consumerId, layer);
+    try {
+      await request("setConsumerLayer", { consumerId, layer });
+    } catch (error) {
+      // Gone meanwhile, or refused: ask again next time.
+      asked.delete(consumerId);
+      if (!closed) console.warn("Could not change a video's size:", error);
+    }
+  };
+
+  /** Tells the page whose video isn't arriving for lack of bandwidth (audio only doesn't count). */
+  const publishPaused = () => {
+    if (closed) return;
+    const paused = new Set<ParticipantId>();
+    if (!quality.audioOnly)
+      for (const [id, layer] of arriving) {
+        const entry = consumers.get(id);
+        if (layer === null && entry) paused.add(entry.participantId);
+      }
+    onVideoPaused(paused);
+  };
+
+  const dropConsumers = (
+    keep: (entry: { consumer: types.Consumer; participantId: ParticipantId; source: MediaSource }) => boolean,
+  ) => {
     let changed = false;
     for (const [id, entry] of consumers) {
       if (keep(entry)) continue;
       entry.consumer.close();
       consumers.delete(id);
       wanted.delete(entry.consumer.producerId);
+      asked.delete(id);
+      arriving.delete(id);
       changed = true;
     }
-    if (changed) publishStreams();
+    if (changed) {
+      publishStreams();
+      publishPaused();
+    }
   };
 
   // --- Sending -------------------------------------------------------------------------------------
 
-  const produce = async (send: types.Transport, track: MediaStreamTrack) => {
+  /** Microphone and camera tracks, by what they carry. */
+  const sourceOf = (track: MediaStreamTrack): MediaSource => (track.kind === "audio" ? "mic" : "camera");
+
+  const produce = async (send: types.Transport, track: MediaStreamTrack, source: MediaSource) => {
     const producer = await send.produce({
       track,
-      // The page owns the camera and microphone (useLocalMedia), and keeps them across calls.
+      // The camera in several sizes; everything else (microphone, screen) as it is.
+      ...(source === "camera" && {
+        encodings: SIMULCAST_ENCODINGS,
+        codecOptions: { videoGoogleStartBitrate: 1000 },
+      }),
+      // The page owns its tracks (useLocalMedia, and the screen capture), and stops them itself.
       stopTracks: false,
       // Mute and camera-off are the tracks' `enabled` flag, set by the page. Without this, the producer
       // would switch a replaced track back on (it only knows its own pause state, which is never used).
       disableTrackOnPause: false,
-      appData: {},
+      appData: { source },
     });
     if (closed) return producer.close();
-    producers.set(track.kind as MediaKind, producer);
+    producers.get(source)?.close();
+    producers.set(source, producer);
+  };
+
+  /** Closes our screen's producers here; the server's copies close with them or already have. */
+  const closeShareProducers = () => {
+    for (const source of ["screen", "screen-audio"] as const) {
+      producers.get(source)?.close();
+      producers.delete(source);
+    }
   };
 
   return {
@@ -349,14 +475,15 @@ export function createMediaSession({
         await createTransport("recv");
         const send = await createTransport("send");
         if (!send || closed) return;
-        send.on("produce", ({ kind, rtpParameters }, callback, errback) => {
-          request("produce", { transportId: send.id, kind, rtpParameters: rtpParameters as MediasoupObject })
+        send.on("produce", ({ kind, rtpParameters, appData }, callback, errback) => {
+          const source = appData.source as MediaSource;
+          request("produce", { transportId: send.id, kind, source, rtpParameters: rtpParameters as MediasoupObject })
             .then(({ id }) => callback({ id }))
             .catch(errback);
         });
         started = true;
         for (const producer of [...initial, ...early.splice(0)]) void consume(producer);
-        for (const track of stream.getTracks()) await produce(send, track);
+        for (const track of stream.getTracks()) await produce(send, track, sourceOf(track));
       } catch (error) {
         if (closed) return;
         // Lost the signaling connection part-way: the page sets up a new session after rejoining.
@@ -403,12 +530,47 @@ export function createMediaSession({
     replaceTracks(next) {
       if (closed) return;
       for (const track of next.getTracks()) {
-        const producer = producers.get(track.kind as MediaKind);
+        const producer = producers.get(sourceOf(track));
         if (!producer || producer.track === track) continue;
         producer
           .replaceTrack({ track })
           .catch((e: unknown) => console.warn(`Could not switch the ${track.kind} being sent`, e));
       }
+    },
+
+    async shareScreen(screen) {
+      const send = transports.send;
+      if (closed || !started || !send) throw new Error("The call is not connected yet.");
+      closeShareProducers();
+      const [video] = screen.getVideoTracks();
+      const [audio] = screen.getAudioTracks();
+      if (!video) throw new Error("Nothing was chosen to share.");
+      // The picture first: the server takes the sound only with a picture.
+      await produce(send, video, "screen");
+      if (audio) await produce(send, audio, "screen-audio");
+    },
+
+    stopShare(tellServer) {
+      if (closed) return;
+      const sharing = producers.has("screen");
+      closeShareProducers();
+      if (sharing && tellServer)
+        request("closeProducer", { source: "screen" }).catch((e: unknown) =>
+          console.warn("Could not tell the server the share stopped:", e),
+        );
+    },
+
+    setVideoQuality(next) {
+      if (closed) return;
+      quality = next;
+      for (const [id, entry] of consumers) if (entry.source === "camera") void askSize(id);
+      publishPaused();
+    },
+
+    layersChanged(consumerId, layer) {
+      if (closed || !consumers.has(consumerId)) return;
+      arriving.set(consumerId, layer);
+      publishPaused();
     },
 
     destroy,

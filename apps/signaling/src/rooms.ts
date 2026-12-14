@@ -37,6 +37,7 @@ import {
   isReaction,
   isRole,
   isRoomId,
+  SHARE_SOURCES,
   WAITING_ROOM_LIMIT,
   type ChatReply,
   type JoinSuccess,
@@ -52,6 +53,7 @@ import {
   type LeaveReason,
   type MediaState,
   type MediasoupObject,
+  type NetworkQuality,
   type Participant,
   type ParticipantId,
   type RoomId,
@@ -60,6 +62,7 @@ import {
 
 import { verifyJoinToken, type JoinClaims } from "./auth/tokens.js";
 import { chatHistory, forgetChat, postChat } from "./chat.js";
+import { holdMeeting, releaseMeeting, type ServerLoad } from "./cluster.js";
 import {
   allowEvent,
   EVENT_LIMITS,
@@ -72,11 +75,14 @@ import { config } from "./config.js";
 import { rtcConfigFor } from "./ice.js";
 import {
   closeMemberMedia,
+  closeSources,
+  isSharing,
   newMemberMedia,
   producersOf,
   registerMediaHandlers,
   type MemberMedia,
 } from "./media/handlers.js";
+import { connectionScore, qualityOf } from "./media/quality.js";
 import { closeRouter, onActiveSpeaker, routerFor, type Router } from "./media/sfu.js";
 import { canModerate, mustWait, newRoomRules, nextHost, roleForNewcomer, type RoomRules } from "./roles.js";
 
@@ -110,6 +116,10 @@ export type Member = {
    * themselves, a rejoin does not turn it back on.
    */
   mutedBy: string | null;
+  /** How well their connection carries the call, as the room is told it (see watchNetworkQuality). */
+  network: NetworkQuality;
+  /** A different level seen at the last check, not yet announced: it must hold for two checks. */
+  networkPending: NetworkQuality | null;
 };
 
 /** Each person may send this many reactions in any window of this length; more are refused ("too-fast"). */
@@ -150,6 +160,12 @@ const waitingRooms = new Map<RoomId, Map<string, Waiter>>();
  */
 const serverFull = (leaving = 0) => byResume.size - leaving >= config.maxServerUsers;
 
+/** For cluster.ts: people in meetings here, and the meetings this server must keep holding. */
+export const serverLoad = (): ServerLoad => ({
+  users: byResume.size,
+  meetings: [...new Set([...rooms.keys(), ...waitingRooms.keys()])],
+});
+
 const others = (member: Member): Member[] =>
   [...(rooms.get(member.roomId)?.values() ?? [])].filter((m) => m.id !== member.id);
 
@@ -165,6 +181,8 @@ const asParticipant = (m: Member): Participant => ({
   guest: m.userId === null,
   connection: m.socketId ? "connected" : "reconnecting",
   hand: m.hand,
+  presenting: isSharing(m.sfu),
+  network: m.network,
   role: m.role,
   ...m.media,
 });
@@ -180,11 +198,41 @@ const speakerIn = (member: Member): ParticipantId | null => {
  * at the server, whatever their browser does. Called whenever their microphone state changes.
  */
 function syncMicrophone(member: Member) {
-  const mic = member.sfu.producers.get("audio");
+  const mic = member.sfu.producers.get("mic");
   if (!mic || mic.closed) return;
   (member.media.audio ? mic.resume() : mic.pause()).catch((error: unknown) =>
     console.warn("Could not pause or resume a microphone:", error instanceof Error ? error.message : error),
   );
+}
+
+/** How often each person's connection is judged. A new level must hold for two checks to be announced. */
+const NETWORK_CHECK_MS = 2000;
+
+/**
+ * Judges everyone's connection every NETWORK_CHECK_MS (media/quality.ts) and tells their room, them
+ * included, when it changes and stays changed. Registered once at startup.
+ */
+export function watchNetworkQuality(io: AppServer) {
+  setInterval(() => {
+    for (const room of rooms.values())
+      for (const member of room.values()) {
+        const score = member.socketId ? connectionScore(member.sfu) : null;
+        // Nothing to judge by (no media flowing, or reconnecting): keep what the room was told.
+        const level = score === null ? member.network : qualityOf(score);
+        if (level === member.network) {
+          member.networkPending = null;
+          continue;
+        }
+        if (member.networkPending !== level) {
+          member.networkPending = level;
+          continue;
+        }
+        member.network = level;
+        member.networkPending = null;
+        const now = asParticipant(member);
+        for (const m of room.values()) if (m.socketId) io.to(m.socketId).emit("participantUpdated", now);
+      }
+  }, NETWORK_CHECK_MS).unref();
 }
 
 /** Tells everyone in a room, the speaker included, who is speaking now. Registered once at startup. */
@@ -318,6 +366,8 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
         theirs.emit("waitingReset");
       }
       waitingRooms.delete(member.roomId);
+      // Nobody is here or waiting: its next join may go to any server.
+      releaseMeeting(member.roomId);
     }
     notifyRoom(member, (to) => to.emit("peerLeft", { id: member.id, reason }));
     // The host left for good: the role passes on (roles.ts says to whom).
@@ -379,6 +429,8 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
       role,
       creator: claims.creator,
       mutedBy: null,
+      network: "good",
+      networkPending: null,
     };
     if (!rooms.has(roomId)) rooms.set(roomId, new Map());
     rooms.get(roomId)!.set(member.id, member);
@@ -395,6 +447,9 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
     if (!isRoomId(roomId)) return reply({ ok: false, error: "invalid-room" });
     const claims: JoinClaims | null = await verifyJoinToken(payload?.token);
     if (claims?.roomId !== roomId) return reply({ ok: false, error: "invalid-token" });
+    // Another server holds this meeting (it was handed elsewhere since this page got its ticket): the
+    // page asks for a new ticket, which names that server.
+    if (!(await holdMeeting(roomId))) return reply({ ok: false, error: "moved" });
     // The room's media router, made now if this is the first person in. Another join may close it
     // meanwhile (its room emptied as it left), so ask until the one we get is open. From here to the
     // reply nothing waits, so it stays open.
@@ -607,6 +662,16 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
   );
 
   socket.on(
+    "stopShare",
+    moderation<{ id: ParticipantId }>((member, { id }) => {
+      const other = moderatable(member, id);
+      if (typeof other === "string") return other;
+      if (!isSharing(other.sfu)) return;
+      changeOther(other, "share-stopped", member.name, () => closeSources(other.sfu, SHARE_SOURCES));
+    }),
+  );
+
+  socket.on(
     "removeParticipant",
     moderation<{ id: ParticipantId }>((member, { id }) => {
       const other = moderatable(member, id);
@@ -725,5 +790,12 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
     }),
   );
 
-  registerMediaHandlers(socket, { inOrder, others, socketOf });
+  /** Someone started sharing: anyone else's share in the room ends, and they are told who took over. */
+  const shareStarted = (member: Member) => {
+    for (const other of others(member))
+      if (isSharing(other.sfu))
+        changeOther(other, "share-taken", member.name, () => closeSources(other.sfu, SHARE_SOURCES));
+  };
+
+  registerMediaHandlers(socket, { inOrder, others, socketOf, update, shareStarted });
 }

@@ -101,6 +101,20 @@ async function currentIds(remembered: Remembered): Promise<DeviceChoice> {
 const exactly = (deviceId: string): MediaTrackConstraints | true =>
   deviceId ? { deviceId: { exact: deviceId } } : true;
 
+/**
+ * The camera at up to 720p and 30 frames a second, if it can: the call sends it in three sizes
+ * (simulcast, 180p to 720p), so the largest tiles can be sharp. A camera that can't simply gives less.
+ */
+const CAMERA: MediaTrackConstraints = {
+  width: { ideal: 1280 },
+  height: { ideal: 720 },
+  frameRate: { ideal: 30, max: 30 },
+};
+
+/** The camera, a particular one if chosen. */
+const camera = (deviceId: string): MediaTrackConstraints =>
+  deviceId ? { ...CAMERA, deviceId: { exact: deviceId } } : CAMERA;
+
 /** True when the request failed only because a remembered device is no longer there. */
 const isMissingDevice = (e: unknown) =>
   e instanceof DOMException && (e.name === "OverconstrainedError" || e.name === "NotFoundError");
@@ -115,7 +129,7 @@ async function requestMedia(remembered: Remembered): Promise<{ stream: MediaStre
   // Chrome ignores a merely preferred ("ideal") device, so ask for the remembered ones exactly…
   if (ids.videoinput || ids.audioinput) {
     try {
-      const stream = await md.getUserMedia({ video: exactly(ids.videoinput), audio: exactly(ids.audioinput) });
+      const stream = await md.getUserMedia({ video: camera(ids.videoinput), audio: exactly(ids.audioinput) });
       return { stream, ids };
     } catch (e) {
       if (!isMissingDevice(e)) throw e;
@@ -123,7 +137,7 @@ async function requestMedia(remembered: Remembered): Promise<{ stream: MediaStre
     }
   }
   return {
-    stream: await md.getUserMedia({ video: true, audio: true }),
+    stream: await md.getUserMedia({ video: CAMERA, audio: true }),
     ids: { ...DEFAULT_CHOICE, audiooutput: ids.audiooutput },
   };
 }
@@ -229,7 +243,7 @@ export function useLocalMedia(): LocalMedia {
   const acquire = useCallback(
     (kind: "videoinput" | "audioinput", deviceId: string) => {
       const id = attempt.current;
-      const constraints = deviceId ? { deviceId: { exact: deviceId } } : true;
+      const constraints = kind === "videoinput" ? camera(deviceId) : exactly(deviceId);
       return navigator.mediaDevices.getUserMedia({ [trackKind(kind)]: constraints }).then((s) => {
         const [track] = s.getTracks();
         // The camera was stopped or restarted meanwhile: this track is no longer wanted.

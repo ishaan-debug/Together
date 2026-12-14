@@ -18,3 +18,23 @@
     background-color: #fff;
   }
 }
+
+// A switch with an explanation under its name.
+.toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 6px;
+  cursor: pointer;
+
+  input {
+    margin-top: 3px;
+  }
+
+  small {
+    display: block;
+    margin-top: 2px;
+    opacity: 0.75;
+    font-size: 0.85em;
+  }
+}

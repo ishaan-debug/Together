@@ -38,7 +38,18 @@ export type Participant = {
    */
   hand: number | null;
   role: Role;
+  /** True while they are sharing their screen. One person at a time: a new share takes over. */
+  presenting: boolean;
+  /** How well their connection carries the call, from the media server's view (see NetworkQuality). */
+  network: NetworkQuality;
 } & MediaState;
+
+/**
+ * How well someone's connection carries the call, judged by the media server from what it receives
+ * from them and what it manages to send them (mediasoup's scores, 0–10, the worse of the two):
+ * "good" (7 and up), "weak" (4–6: video may drop to a smaller size), "poor" (below 4: expect gaps).
+ */
+export type NetworkQuality = "good" | "weak" | "poor";
 
 /**
  * "invalid-room": not a meeting code. "room-full": no place left. "invalid-token": the join token is
@@ -48,9 +59,18 @@ export type Participant = {
  * "waiting-full": too many people are already waiting to be let in (WAITING_ROOM_LIMIT).
  * "server-full": the server holds as many people as it can (MAX_SERVER_USERS, across all meetings).
  * "too-fast": this connection asked to join too many times in a short while; wait and try again.
+ * "moved": another server holds this meeting; get a new join ticket, which names it, and join there.
  */
 export type JoinError =
-  "invalid-room" | "room-full" | "invalid-token" | "locked" | "removed" | "waiting-full" | "server-full" | "too-fast";
+  | "invalid-room"
+  | "room-full"
+  | "invalid-token"
+  | "locked"
+  | "removed"
+  | "waiting-full"
+  | "server-full"
+  | "too-fast"
+  | "moved";
 
 /**
  * "left": they hung up or closed the meeting page. "disconnected": their connection to the server
@@ -83,6 +103,12 @@ export type MediasoupObject = Record<string, unknown>;
 
 export type MediaKind = "audio" | "video";
 
+/**
+ * What a producer carries: your microphone ("mic") and camera ("camera"), or a shared screen
+ * ("screen") and, when the browser offers it, the shared tab's sound ("screen-audio").
+ */
+export type MediaSource = "mic" | "camera" | "screen" | "screen-audio";
+
 /** "send" carries your microphone and camera to the server; "recv" carries everyone else's to you. */
 export type TransportDirection = "send" | "recv";
 
@@ -94,15 +120,16 @@ export type TransportInfo = {
   dtlsParameters: MediasoupObject;
 };
 
-/** Someone's microphone or camera, as sent to the media server. */
-export type ProducerInfo = { id: string; participantId: ParticipantId; kind: MediaKind };
+/** Someone's microphone, camera or shared screen, as sent to the media server. */
+export type ProducerInfo = { id: string; participantId: ParticipantId; kind: MediaKind; source: MediaSource };
 
-/** Your copy of someone's microphone or camera, created by the server for your receive transport. */
+/** Your copy of someone's microphone, camera or screen, created by the server for your receive transport. */
 export type ConsumerInfo = {
   id: string;
   producerId: string;
   participantId: ParticipantId;
   kind: MediaKind;
+  source: MediaSource;
   rtpParameters: MediasoupObject;
 };
 
@@ -173,10 +200,15 @@ export type ModerationReply = { ok: true; self: Participant } | { ok: false; err
 
 /**
  * Why you changed without asking to: "muted" (someone muted your microphone; only you can turn it back
- * on), "hand-lowered", or "role". `by` is who did it, or null when the server did (the host left and
- * the role passed on, or the meeting's creator came back and took it).
+ * on), "hand-lowered", "role", "share-stopped" (a host or moderator stopped your screen share) or
+ * "share-taken" (`by` started sharing, which ended yours). `by` is who did it, or null when the server
+ * did (the host left and the role passed on, or the meeting's creator came back and took it).
+ * After "share-stopped" or "share-taken", stop capturing the screen: the server has closed it.
  */
-export type SelfChange = { kind: "muted" | "hand-lowered" | "role"; by: string | null };
+export type SelfChange = {
+  kind: "muted" | "hand-lowered" | "role" | "share-stopped" | "share-taken";
+  by: string | null;
+};
 
 // --- Waiting room -----------------------------------------------------------------------------------
 //
@@ -240,6 +272,12 @@ export interface ServerToClientEvents {
   producerAdded: (producer: ProducerInfo) => void;
   /** Something you were receiving stopped (its sender left or replaced it): remove its track. */
   consumerClosed: (payload: { consumerId: string }) => void;
+  /**
+   * The size of a camera you are receiving changed: `layer` is the one arriving now (0 smallest, up to
+   * SIMULCAST_LAYERS − 1), or null when none is (your connection can't carry even the smallest, or you
+   * turned it off): show that video as paused.
+   */
+  consumerLayers: (payload: { consumerId: string; layer: number | null }) => void;
   /**
    * Someone else became the loudest voice in the room (you included). Sent only when it changes, so
    * whoever it names stays the active speaker through silence until someone else talks.
@@ -321,6 +359,8 @@ export interface ClientToServerEvents {
   /** Make someone moderator or participant, or hand them the host role (you become moderator). Host only. */
   setRole: (payload: { id: ParticipantId; role: Role }, ack: (reply: ModerationReply) => void) => void;
   /** Lock the meeting to newcomers, or unlock it. Host only. */
+  /** Stop someone's screen share. Host and moderators (moderators: participants only, as with mute). */
+  stopShare: (payload: { id: ParticipantId }, ack: (reply: ModerationReply) => void) => void;
   lockRoom: (payload: { locked: boolean }, ack: (reply: ModerationReply) => void) => void;
   /** Make everyone ask to join (on), or only guests (off). Host only. */
   setWaitingRoom: (payload: { on: boolean }, ack: (reply: ModerationReply) => void) => void;
@@ -346,12 +386,20 @@ export interface ClientToServerEvents {
   ) => void;
   /** Start sending your microphone or camera, replacing what you sent of that kind before. */
   produce: (
-    payload: { transportId: string; kind: MediaKind; rtpParameters: MediasoupObject },
+    payload: { transportId: string; kind: MediaKind; source: MediaSource; rtpParameters: MediasoupObject },
     ack: (reply: MediaReply<{ id: string }>) => void,
   ) => void;
   /** Receive someone's microphone or camera. The consumer starts paused: resume it once it is set up. */
   consume: (payload: { producerId: string }, ack: (reply: MediaReply<{ consumer: ConsumerInfo }>) => void) => void;
   resumeConsumer: (payload: { consumerId: string }, ack: (reply: MediaReply) => void) => void;
+  /** Stop sending one of your producers (ending a screen share closes "screen" and "screen-audio"). */
+  closeProducer: (payload: { source: MediaSource }, ack: (reply: MediaReply) => void) => void;
+  /**
+   * Choose the size of a camera you receive: `layer` 0 (smallest) up to SIMULCAST_LAYERS − 1, the most
+   * you want (the server sends less when your connection can't carry it); null to stop receiving its
+   * video (audio only). Other media ignore the size.
+   */
+  setConsumerLayer: (payload: { consumerId: string; layer: number | null }, ack: (reply: MediaReply) => void) => void;
   /** The transport's network path broke: new ICE parameters to look for a new one with. */
   restartIce: (
     payload: { transportId: string },

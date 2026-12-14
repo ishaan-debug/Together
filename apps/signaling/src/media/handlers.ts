@@ -1,7 +1,10 @@
 // Media requests from browsers: transports to the media server, and what goes over them.
 //
 // Each person has at most one send transport (their microphone and camera, one producer each) and
-// one receive transport (a consumer for each microphone and camera of everyone else in the room).
+// one receive transport (a consumer for each microphone and camera of everyone else in the room). While
+// someone shares their screen, they send it too ("screen", and "screen-audio" when the browser shares
+// the tab's sound), and everyone else receives it. One person shares at a time: starting a share ends
+// anyone else's (rooms.ts tells them).
 // Every request acts only on the person's own transports, producers and consumers, and can only
 // consume what someone in the same room is sending.
 //
@@ -13,11 +16,16 @@
 import {
   isMediaId,
   isMediaKind,
+  isMediaSource,
   isMediasoupObject,
+  SHARE_SOURCES,
+  SIMULCAST_LAYERS,
+  SOURCE_KINDS,
   type ConsumerInfo,
   type MediaError,
   type MediaKind,
   type MediaReply,
+  type MediaSource,
   type MediasoupObject,
   type ProducerInfo,
   type TransportDirection,
@@ -35,7 +43,7 @@ export type MemberMedia = {
   recv?: types.WebRtcTransport;
   /** What their browser can play, sent with their receive transport. */
   rtpCapabilities?: types.RtpCapabilities;
-  producers: Map<MediaKind, types.Producer>;
+  producers: Map<MediaSource, types.Producer>;
   /** By consumer ID. */
   consumers: Map<string, types.Consumer>;
   /** Set when they leave: anything created for them after that is closed at once. */
@@ -56,7 +64,40 @@ export function closeMemberMedia(media: MemberMedia) {
 
 /** What the given members are sending, for someone joining their room. */
 export const producersOf = (members: Member[]): ProducerInfo[] =>
-  members.flatMap((m) => [...m.sfu.producers.values()].map((p) => ({ id: p.id, participantId: m.id, kind: p.kind })));
+  members.flatMap((m) =>
+    [...m.sfu.producers].map(([source, p]) => ({ id: p.id, participantId: m.id, kind: p.kind, source })),
+  );
+
+/** Whether someone is sharing their screen. */
+export const isSharing = (media: MemberMedia) => media.producers.has("screen");
+
+/** How much someone may send: more while they share their screen. */
+const allowedBitrate = (media: MemberMedia) =>
+  config.media.maxIncomingBitrate + (isSharing(media) ? config.media.screenBitrate : 0);
+
+const applyBitrate = (media: MemberMedia) =>
+  media.send
+    ?.setMaxIncomingBitrate(allowedBitrate(media))
+    .catch((error: unknown) =>
+      console.warn("Could not set a sending limit:", error instanceof Error ? error.message : error),
+    );
+
+/**
+ * Stops some of someone's producers (everyone's copies close, and they are told with consumerClosed).
+ * True if anything was being sent. Run inside rooms.ts's update, so the room hears they stopped presenting.
+ */
+export function closeSources(media: MemberMedia, sources: readonly MediaSource[]): boolean {
+  let closed = false;
+  for (const source of sources) {
+    const producer = media.producers.get(source);
+    if (!producer) continue;
+    producer.close();
+    media.producers.delete(source);
+    closed = true;
+  }
+  if (closed) void applyBitrate(media);
+  return closed;
+}
 
 type Deps = {
   /** Runs a task after this connection's earlier events (see rooms.ts). */
@@ -65,6 +106,10 @@ type Deps = {
   others: (member: Member) => Member[];
   /** The member's current connection, or null while it is down. */
   socketOf: (member: Member) => AppSocket | null;
+  /** Changes a member and tells their room if they look different (e.g. started presenting). */
+  update: (member: Member, change: () => void) => boolean;
+  /** The member started sharing their screen: end anyone else's share in the room. */
+  shareStarted: (member: Member) => void;
 };
 
 class MediaRequestError extends Error {
@@ -79,7 +124,7 @@ const fail = (code: MediaError): never => {
 
 const asJson = (value: unknown) => value as MediasoupObject;
 
-export function registerMediaHandlers(socket: AppSocket, { inOrder, others, socketOf }: Deps) {
+export function registerMediaHandlers(socket: AppSocket, { inOrder, others, socketOf, update, shareStarted }: Deps) {
   /** Runs a request for this connection's member, in order, and replies with its result or error. */
   const handle =
     <P, R extends object>(name: string, work: (member: Member, payload: Partial<P>) => Promise<R>) =>
@@ -120,11 +165,11 @@ export function registerMediaHandlers(socket: AppSocket, { inOrder, others, sock
           transport.close();
           return fail("not-in-room");
         }
-        if (direction === "send") await transport.setMaxIncomingBitrate(config.media.maxIncomingBitrate);
-        else media.rtpCapabilities = rtpCapabilities as types.RtpCapabilities;
+        if (direction === "recv") media.rtpCapabilities = rtpCapabilities as types.RtpCapabilities;
         // Closing the old one closes what was on it; their "transportclose" handlers forget them.
         media[direction]?.close();
         media[direction] = transport;
+        if (direction === "send") await transport.setMaxIncomingBitrate(allowedBitrate(media));
         return {
           transport: {
             id: transport.id,
@@ -152,39 +197,67 @@ export function registerMediaHandlers(socket: AppSocket, { inOrder, others, sock
 
   socket.on(
     "produce",
-    handle<{ transportId: string; kind: MediaKind; rtpParameters: MediasoupObject }, { id: string }>(
-      "produce",
-      async (member, { transportId, kind, rtpParameters }) => {
-        const transport = transportOf(member, transportId);
-        if (transport !== member.sfu.send || !isMediaKind(kind) || !isMediasoupObject(rtpParameters))
-          return fail("invalid");
-        const producer = await transport.produce<ProducerData>({
-          kind,
-          rtpParameters: rtpParameters as types.RtpParameters,
-          appData: { participantId: member.id },
-        });
-        const media = member.sfu;
-        if (media.closed || media.send !== transport) {
-          producer.close();
-          return fail("unknown-transport");
-        }
-        // Microphones go to the room's speaker observer (which drops them when they close). A muted
-        // one is not passed on until it is turned on (see syncMicrophone in rooms.ts).
-        if (kind === "audio") {
-          if (!member.media.audio) await producer.pause();
-          await member.router.appData.speakers?.addProducer({ producerId: producer.id });
-        }
-        // One microphone and one camera each: a new one replaces the old (whose copies then close).
-        media.producers.get(kind)?.close();
-        media.producers.set(kind, producer);
-        producer.on("transportclose", () => {
-          if (media.producers.get(kind) === producer) media.producers.delete(kind);
-        });
-        const info: ProducerInfo = { id: producer.id, participantId: member.id, kind };
-        for (const other of others(member)) socketOf(other)?.emit("producerAdded", info);
-        return { id: producer.id };
-      },
-    ),
+    handle<
+      { transportId: string; kind: MediaKind; source: MediaSource; rtpParameters: MediasoupObject },
+      { id: string }
+    >("produce", async (member, { transportId, kind, source, rtpParameters }) => {
+      const transport = transportOf(member, transportId);
+      if (
+        transport !== member.sfu.send ||
+        !isMediaKind(kind) ||
+        !isMediaSource(source) ||
+        SOURCE_KINDS[source] !== kind ||
+        !isMediasoupObject(rtpParameters)
+      )
+        return fail("invalid");
+      // A share's sound comes with its picture, never alone.
+      if (source === "screen-audio" && !isSharing(member.sfu)) return fail("invalid");
+      const producer = await transport.produce<ProducerData>({
+        kind,
+        rtpParameters: rtpParameters as types.RtpParameters,
+        appData: { participantId: member.id, source },
+      });
+      const media = member.sfu;
+      if (media.closed || media.send !== transport) {
+        producer.close();
+        return fail("unknown-transport");
+      }
+      // Microphones go to the room's speaker observer (which drops them when they close); a shared
+      // tab's sound does not, so playing a video does not make the presenter the speaker. A muted
+      // microphone is not passed on until it is turned on (see syncMicrophone in rooms.ts).
+      if (source === "mic") {
+        if (!member.media.audio) await producer.pause();
+        await member.router.appData.speakers?.addProducer({ producerId: producer.id });
+      }
+      // One of each source: a new one replaces the old (whose copies then close).
+      update(member, () => {
+        media.producers.get(source)?.close();
+        media.producers.set(source, producer);
+      });
+      producer.on("transportclose", () => {
+        if (media.producers.get(source) !== producer) return;
+        update(member, () => media.producers.delete(source));
+        if (source === "screen") void applyBitrate(media);
+      });
+      if (source === "screen") {
+        void applyBitrate(media);
+        // One share at a time: this one takes over.
+        shareStarted(member);
+      }
+      const info: ProducerInfo = { id: producer.id, participantId: member.id, kind, source };
+      for (const other of others(member)) socketOf(other)?.emit("producerAdded", info);
+      return { id: producer.id };
+    }),
+  );
+
+  socket.on(
+    "closeProducer",
+    handle<{ source: MediaSource }, object>("closeProducer", async (member, { source }) => {
+      if (!isMediaSource(source)) return fail("invalid");
+      // Ending a share ends its picture and its sound together.
+      update(member, () => closeSources(member.sfu, SHARE_SOURCES.includes(source) ? SHARE_SOURCES : [source]));
+      return {};
+    }),
   );
 
   socket.on(
@@ -195,8 +268,15 @@ export function registerMediaHandlers(socket: AppSocket, { inOrder, others, sock
       const { recv, rtpCapabilities } = media;
       if (!recv || !rtpCapabilities) return fail("unknown-transport");
       // Only what someone else in the same room is sending.
-      const owner = others(member).find((m) => [...m.sfu.producers.values()].some((p) => p.id === producerId));
-      if (!owner) return fail("unknown-producer");
+      let owner: Member | undefined;
+      let source: MediaSource | undefined;
+      for (const m of others(member))
+        for (const [s, p] of m.sfu.producers)
+          if (p.id === producerId) {
+            owner = m;
+            source = s;
+          }
+      if (!owner || !source) return fail("unknown-producer");
       if (!member.router.canConsume({ producerId, rtpCapabilities })) return fail("failed");
       // Asking again for something already received replaces that copy.
       for (const existing of media.consumers.values()) {
@@ -206,7 +286,13 @@ export function registerMediaHandlers(socket: AppSocket, { inOrder, others, sock
       }
 
       // Paused until the browser has set it up, so its first video frame is not lost (see resumeConsumer).
-      const consumer = await recv.consume({ producerId, rtpCapabilities, paused: true });
+      // A camera starts at the middle size; the page then asks for the size its tiles need.
+      const consumer = await recv.consume({
+        producerId,
+        rtpCapabilities,
+        paused: true,
+        preferredLayers: { spatialLayer: Math.floor(SIMULCAST_LAYERS / 2) },
+      });
       if (media.closed || media.recv !== recv) {
         consumer.close();
         return fail("unknown-transport");
@@ -219,12 +305,19 @@ export function registerMediaHandlers(socket: AppSocket, { inOrder, others, sock
         forget();
         socketOf(member)?.emit("consumerClosed", { consumerId: consumer.id });
       });
+      // The size arriving changed: the server drops to a smaller one, or to none, when this person's
+      // connection can't carry it, and goes back up when it can. Their page shows video as paused at none.
+      if (consumer.type === "simulcast")
+        consumer.on("layerschange", (layers) =>
+          socketOf(member)?.emit("consumerLayers", { consumerId: consumer.id, layer: layers?.spatialLayer ?? null }),
+        );
       return {
         consumer: {
           id: consumer.id,
           producerId,
           participantId: owner.id,
           kind: consumer.kind,
+          source,
           rtpParameters: asJson(consumer.rtpParameters),
         },
       };
@@ -239,6 +332,29 @@ export function registerMediaHandlers(socket: AppSocket, { inOrder, others, sock
       await consumer.resume();
       return {};
     }),
+  );
+
+  socket.on(
+    "setConsumerLayer",
+    handle<{ consumerId: string; layer: number | null }, object>(
+      "setConsumerLayer",
+      async (member, { consumerId, layer }) => {
+        if (!isMediaId(consumerId)) return fail("invalid");
+        if (layer !== null && !(Number.isInteger(layer) && layer! >= 0 && layer! < SIMULCAST_LAYERS))
+          return fail("invalid");
+        const consumer = member.sfu.consumers.get(consumerId) ?? fail("unknown-consumer");
+        // Sizes are for video; audio always flows.
+        if (consumer.kind !== "video") return {};
+        // Audio only: nothing is sent for it until it is asked for again.
+        if (layer === null || layer === undefined) {
+          await consumer.pause();
+          return {};
+        }
+        if (consumer.type === "simulcast") await consumer.setPreferredLayers({ spatialLayer: layer });
+        if (consumer.paused) await consumer.resume();
+        return {};
+      },
+    ),
   );
 
   socket.on(

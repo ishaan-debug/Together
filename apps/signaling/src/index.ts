@@ -13,8 +13,15 @@ import { checkDatabase, databaseIsUp, DatabaseNotReadyError, describeUrl, pool }
 import { apiErrorHandler } from "./http.js";
 import { describeMediaServer, startMediaServer } from "./media/sfu.js";
 import { meetingsRouter } from "./meetings/routes.js";
+import { clusterIsUp, describeUrl as describeRedis, startCluster, stopCluster } from "./cluster.js";
 import { allowConnection } from "./limits.js";
-import { announceActiveSpeakers, registerRoomHandlers, type SocketData } from "./rooms.js";
+import {
+  announceActiveSpeakers,
+  registerRoomHandlers,
+  serverLoad,
+  watchNetworkQuality,
+  type SocketData,
+} from "./rooms.js";
 
 // Refuse to start without a usable database, with a message that says what to do.
 try {
@@ -38,6 +45,20 @@ try {
   process.exit(1);
 }
 
+// Redis says which server holds each meeting. Like the database, it must be reachable at startup.
+try {
+  await startCluster(serverLoad);
+} catch (error) {
+  console.error(
+    `Could not connect to Redis (${describeRedis(config.cluster.redisUrl)}):`,
+    error instanceof Error ? error.message : error,
+  );
+  console.error("Start it with `npm run services:up`, or set REDIS_URL.");
+  await stopCluster().catch(() => undefined);
+  await pool.end();
+  process.exit(1);
+}
+
 const app = express();
 app.disable("x-powered-by");
 if (config.trustProxy > 0) app.set("trust proxy", config.trustProxy);
@@ -51,12 +72,17 @@ app.get("/", (_req, res) => {
   res.send("Running");
 });
 
-// 503 while the database is unreachable, so a load balancer or orchestrator can tell.
+// 503 while the database is unreachable, so a load balancer or orchestrator can tell. Without Redis the
+// server still works on its own, so that is reported but not a 503 (otherwise every server would be
+// taken out at once when Redis goes down).
 app.get("/health", async (_req, res) => {
   const database = (await databaseIsUp()) ? "ok" : "down";
+  const redis = clusterIsUp() ? "ok" : "down";
   res.status(database === "ok" ? 200 : 503).json({
-    status: database === "ok" ? "ok" : "degraded",
+    status: database === "ok" && redis === "ok" ? "ok" : "degraded",
     database,
+    redis,
+    server: config.cluster.serverId,
     uptime: process.uptime(),
   });
 });
@@ -102,6 +128,7 @@ io.use((socket, next) => {
 });
 
 announceActiveSpeakers(io);
+watchNetworkQuality(io);
 io.on("connection", (socket) => {
   registerRoomHandlers(io, socket);
 });
@@ -109,6 +136,9 @@ io.on("connection", (socket) => {
 server.listen(config.port, () => {
   console.log(`Signaling server listening on port ${config.port}`);
   console.log(`Database: ${describeUrl(config.databaseUrl)}`);
+  console.log(
+    `Server "${config.cluster.serverId}" at ${config.cluster.publicUrl}, Redis ${describeRedis(config.cluster.redisUrl)}`,
+  );
   const { stunUrls, turnUrls, transportPolicy } = config.ice;
   console.log(`ICE: ${stunUrls.length} STUN, ${turnUrls.length} TURN URL(s), policy "${transportPolicy}"`);
   console.log(`Media server: ${describeMediaServer()}`);

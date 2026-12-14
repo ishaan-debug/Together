@@ -8,7 +8,7 @@
 
 import * as mediasoup from "mediasoup";
 import type { types } from "mediasoup";
-import type { RoomId } from "@together/shared";
+import type { MediaSource, RoomId } from "@together/shared";
 
 import { config } from "../config.js";
 
@@ -38,8 +38,8 @@ type RouterData = {
 };
 export type Router = types.Router<RouterData>;
 
-/** Producers carry who sent them, so the speaker observer can say who is speaking. */
-export type ProducerData = { participantId: string };
+/** Producers carry who sent them (so the speaker observer can say who is speaking) and what they carry. */
+export type ProducerData = { participantId: string; source: MediaSource };
 
 // How often the speaker observer re-decides, in milliseconds. Short enough to follow a conversation,
 // long enough that a cough does not move the highlight.

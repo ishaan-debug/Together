@@ -24,4 +24,9 @@ export type JoinTicket = {
   expiresIn: number;
   /** The name the others will see. */
   name: string;
+  /**
+   * The signaling server holding the meeting, as a URL: connect Socket.IO there to join. With several
+   * servers each meeting lives on one of them (roadmap 3.1).
+   */
+  server: string;
 };

@@ -7,7 +7,7 @@
 //
 // A legitimate page stays well inside every limit; they are there to stop scripts and runaway loops.
 // Nothing that stops sending media or ends a call is ever refused: leaving, turning a microphone or
-// camera off, and lowering your hand always go through.
+// camera off, stopping a screen share, and lowering your hand always go through.
 
 import type { ClientToServerEvents, MediaState } from "@together/shared";
 
@@ -52,6 +52,7 @@ export const EVENT_LIMITS: Record<keyof ClientToServerEvents, EventLimit | null>
   muteParticipant: per(30, 10),
   lowerHand: per(30, 10),
   removeParticipant: per(30, 10),
+  stopShare: per(30, 10),
   admitParticipant: per(30, 10),
   denyParticipant: per(30, 10),
   setRole: per(10, 10),
@@ -60,10 +61,15 @@ export const EVENT_LIMITS: Record<keyof ClientToServerEvents, EventLimit | null>
   // Each join makes two transports and two producers; a reconnect does it again.
   createTransport: per(30, 60),
   connectTransport: per(30, 60),
+  // Sharing a screen produces one or two more each time it starts.
   produce: per(30, 60),
+  // Stopping is never refused (see neverRefused); this only counts it.
+  closeProducer: per(30, 60),
   // Joining a full meeting receives everyone's microphone and camera at once, and resumes each.
   consume: per(4 * config.maxRoomSize, 10),
   resumeConsumer: per(4 * config.maxRoomSize, 10),
+  // A page asks again for every camera when its tiles change size, or audio only is switched.
+  setConsumerLayer: per(4 * config.maxRoomSize, 10),
   // While a connection is broken the page asks every 5 seconds in each direction.
   restartIce: per(20, 60),
 };
@@ -74,7 +80,7 @@ export const REFUSAL_WINDOW_MS = 10_000;
 
 /** Requests that stop something are never refused, whatever the rate. */
 export function neverRefused(event: string, payload: unknown, current: MediaState | undefined): boolean {
-  if (event === "leaveRoom") return true;
+  if (event === "leaveRoom" || event === "closeProducer") return true;
   if (event === "raiseHand") return (payload as { raised?: unknown } | null)?.raised === false;
   if (event === "updateMedia") {
     const next = payload as Partial<MediaState> | null;

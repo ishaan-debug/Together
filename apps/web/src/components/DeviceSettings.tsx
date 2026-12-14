@@ -16,7 +16,7 @@ const LABELS: Record<DeviceKind, { title: string; fallback: string }> = {
 
 /** Choose the camera, microphone and (where the browser allows it) speaker used in the call. */
 const DeviceSettings = ({ onClose }: { onClose: () => void }) => {
-  const { media, stream } = useSocketContext();
+  const { media, stream, audioOnly, setAudioOnly } = useSocketContext();
   const { devices, selected, selectDevice, canChooseSpeaker } = media;
   const id = useId();
 
@@ -64,6 +64,21 @@ const DeviceSettings = ({ onClose }: { onClose: () => void }) => {
       {field("videoinput")}
       {field("audioinput")}
       {canChooseSpeaker && field("audiooutput")}
+      <label className={classes.toggle}>
+        <input
+          type="checkbox"
+          checked={audioOnly}
+          onChange={(e) => setAudioOnly(e.target.checked)}
+          data-testid="audio-only"
+        />
+        <span>
+          Audio only
+          <small>
+            Don&apos;t receive anyone&apos;s camera, to save data on a weak connection. You still hear everyone and see
+            shared screens.
+          </small>
+        </span>
+      </label>
     </div>
   );
 };

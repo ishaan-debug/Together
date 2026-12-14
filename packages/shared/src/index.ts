@@ -6,7 +6,7 @@ export type * from "./auth.js";
 export type * from "./meetings.js";
 
 import type { SignupRequest } from "./auth.js";
-import type { MediaKind, MediaState, MediasoupObject, Role } from "./events.js";
+import type { MediaKind, MediaSource, MediaState, MediasoupObject, Role } from "./events.js";
 
 /** A meeting code such as "abc-defg-hij": 10 lowercase letters, about 47 bits of randomness. */
 export type RoomId = string;
@@ -59,6 +59,27 @@ export function isMediaId(value: unknown): value is string {
 export function isMediaKind(value: unknown): value is MediaKind {
   return value === "audio" || value === "video";
 }
+
+/** Each source and the kind of media it carries. */
+export const SOURCE_KINDS: Record<MediaSource, MediaKind> = {
+  mic: "audio",
+  camera: "video",
+  screen: "video",
+  "screen-audio": "audio",
+};
+
+export function isMediaSource(value: unknown): value is MediaSource {
+  return typeof value === "string" && Object.hasOwn(SOURCE_KINDS, value);
+}
+
+/**
+ * Cameras are sent in this many sizes at once (simulcast), smallest first: each person receives the size
+ * that fits how big they show it, and a smaller one when their connection can't carry it.
+ */
+export const SIMULCAST_LAYERS = 3;
+
+/** The sources a screen share is made of: ending a share closes both. */
+export const SHARE_SOURCES: readonly MediaSource[] = ["screen", "screen-audio"];
 
 /** A plain JSON object, as mediasoup's parameter objects are; mediasoup checks what is inside. */
 export function isMediasoupObject(value: unknown): value is MediasoupObject {

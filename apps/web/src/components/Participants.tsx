@@ -7,12 +7,14 @@ import {
   LockSimple,
   Microphone,
   MicrophoneSlash,
+  MonitorArrowUp,
   VideoCamera,
   VideoCameraSlash,
   X,
 } from "@phosphor-icons/react";
 import { canAdmit, canModerate, ROLE_NAMES, type Participant, type ParticipantId } from "@together/shared";
 
+import { NetworkIcon } from "./VideoGrid";
 import { useSocketContext, type ModerateError } from "@/contexts/SocketContext";
 import panel from "@/styles/components/panel.module.scss";
 import classes from "@/styles/components/participants.module.scss";
@@ -166,6 +168,13 @@ const Participants = ({ onClose }: { onClose: () => void }) => {
               )}
               {p.connection === "reconnecting" && <span className={classes.note}> · reconnecting…</span>}
             </span>
+            <NetworkIcon quality={p.network} who={p === you ? "You" : p.name} />
+            {p.presenting && (
+              <span className={classes.on} title="Presenting" data-testid="participant-presenting">
+                <MonitorArrowUp weight="bold" aria-hidden />
+                <span className={classes.visuallyHidden}>Presenting</span>
+              </span>
+            )}
             {p.hand !== null && (
               <span className={classes.hand} title="Hand raised" data-testid="participant-hand">
                 <Hand weight="fill" aria-hidden />
@@ -237,7 +246,7 @@ const ActionsMenu = ({
   person: Participant;
   run: (request: Promise<ModerateError | null>) => Promise<void>;
 }) => {
-  const { self, muteParticipant, lowerHand, removeParticipant, setRole } = useSocketContext();
+  const { self, muteParticipant, lowerHand, removeParticipant, setRole, stopShareOf } = useSocketContext();
   const [confirming, setConfirming] = useState<"remove" | "host" | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -277,6 +286,11 @@ const ActionsMenu = ({
           {may && p.audio && (
             <button role="menuitem" onClick={() => void run(muteParticipant(p.id))}>
               Mute
+            </button>
+          )}
+          {may && p.presenting && (
+            <button role="menuitem" onClick={() => void run(stopShareOf(p.id))}>
+              Stop presenting
             </button>
           )}
           {may && p.hand !== null && (
