@@ -14,8 +14,15 @@
 // can mute people, lower hands and remove people; the host can also change roles and lock the room.
 // The server checks every such request against the sender's role, whatever their page shows.
 //
-// Every handler is safe to repeat: joining the room you are in, or leaving when you are in none,
-// changes nothing and notifies nobody.
+// Some people wait to be let in instead (roles.ts, mustWait): guests always, everyone while the host has
+// the waiting room on. Someone waiting is not a member: they get nothing from the room and the room
+// does not see them, apart from its host and moderators, who admit or deny them. Admitting someone makes
+// them a member exactly as a join would. A waiting place belongs to a connection: if it drops, or the
+// page leaves, the request goes; asking again puts them at the back. If everyone leaves the meeting,
+// the people waiting are told to ask again (waitingReset), and the first back in starts it afresh.
+//
+// Every handler is safe to repeat: joining the room you are in (or are waiting for), or leaving when you
+// are in none, changes nothing and notifies nobody.
 //
 // Media goes through the server (media/sfu.ts): each room has a router, made when the first person
 // joins and closed when the last one leaves, and each member's transports, microphone and camera live
@@ -25,11 +32,15 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Server, Socket } from "socket.io";
 import {
+  canAdmit,
   isMediaState,
   isReaction,
   isRole,
   isRoomId,
+  WAITING_ROOM_LIMIT,
   type ChatReply,
+  type JoinSuccess,
+  type WaitingPerson,
   type ModerationError,
   type ModerationReply,
   type Role,
@@ -49,7 +60,14 @@ import {
 
 import { verifyJoinToken, type JoinClaims } from "./auth/tokens.js";
 import { chatHistory, forgetChat, postChat } from "./chat.js";
-import { allowEvent, type RecentTimes } from "./limits.js";
+import {
+  allowEvent,
+  EVENT_LIMITS,
+  neverRefused,
+  REFUSAL_LIMIT,
+  REFUSAL_WINDOW_MS,
+  type RecentTimes,
+} from "./limits.js";
 import { config } from "./config.js";
 import { rtcConfigFor } from "./ice.js";
 import {
@@ -60,7 +78,7 @@ import {
   type MemberMedia,
 } from "./media/handlers.js";
 import { closeRouter, onActiveSpeaker, routerFor, type Router } from "./media/sfu.js";
-import { canModerate, newRoomRules, nextHost, roleForNewcomer, type RoomRules } from "./roles.js";
+import { canModerate, mustWait, newRoomRules, nextHost, roleForNewcomer, type RoomRules } from "./roles.js";
 
 export type Member = {
   id: ParticipantId;
@@ -98,8 +116,18 @@ export type Member = {
 export const REACTION_BURST = 10;
 export const REACTION_WINDOW_MS = 5000;
 
-/** What the server remembers about each connection. */
-export type SocketData = { member?: Member };
+/** Someone waiting to be let into a room, on one connection. */
+type Waiter = {
+  person: WaitingPerson;
+  roomId: RoomId;
+  socketId: string;
+  /** From the join token they asked with, checked then; admitting them does not need a new one. */
+  claims: JoinClaims;
+  media: MediaState | null;
+};
+
+/** What the server remembers about each connection: the member it is, or the request it is waiting on. */
+export type SocketData = { member?: Member; waiting?: Waiter };
 
 type AppServer = Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
 export type AppSocket = Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
@@ -112,9 +140,24 @@ const rooms = new Map<RoomId, Map<ParticipantId, Member>>();
 const byResume = new Map<string, Member>();
 /** Each open room's lock and removed accounts; forgotten with the room. */
 const roomRules = new Map<RoomId, RoomRules>();
+/** Who is waiting to be let into each room, oldest first (a Map keeps the order they were added in). */
+const waitingRooms = new Map<RoomId, Map<string, Waiter>>();
+
+/**
+ * Whether one more person would take the server past MAX_SERVER_USERS. Every member, in any room, has
+ * one resume token, so byResume counts them all, including those reconnecting. `leaving`: places the
+ * newcomer gives up by coming in (1 if they are moving from another room).
+ */
+const serverFull = (leaving = 0) => byResume.size - leaving >= config.maxServerUsers;
 
 const others = (member: Member): Member[] =>
   [...(rooms.get(member.roomId)?.values() ?? [])].filter((m) => m.id !== member.id);
+
+const waitingIn = (roomId: RoomId): WaitingPerson[] =>
+  [...(waitingRooms.get(roomId)?.values() ?? [])].map((w) => w.person);
+
+/** The waiting list as this member may see it: all of it for the host and moderators, else nothing. */
+const waitingFor = (member: Member): WaitingPerson[] => (canAdmit(member.role) ? waitingIn(member.roomId) : []);
 
 const asParticipant = (m: Member): Participant => ({
   id: m.id,
@@ -154,6 +197,22 @@ export function announceActiveSpeakers(io: AppServer) {
 const sameParticipant = (a: Participant, b: Participant) =>
   (Object.keys(a) as (keyof Participant)[]).every((key) => a[key] === b[key]);
 
+/** Everything a member's page needs to be in the meeting: the reply to a join, or the admitted event. */
+const joinSuccess = (member: Member): JoinSuccess => ({
+  ok: true,
+  self: asParticipant(member),
+  peers: others(member).map(asParticipant),
+  rtc: rtcConfigFor(config.ice, member.id),
+  router: member.router.rtpCapabilities as unknown as MediasoupObject,
+  producers: producersOf(others(member)),
+  activeSpeaker: speakerIn(member),
+  chat: chatHistory(member.roomId),
+  locked: roomRules.get(member.roomId)?.locked ?? false,
+  waitingRoom: roomRules.get(member.roomId)?.waitingRoom ?? false,
+  waiting: waitingFor(member),
+  resume: member.resume,
+});
+
 export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
   // Events from one connection are handled one at a time, in the order they were sent. Joining waits
   // for the token check, and without this a "leave" sent right after a "join" could run first and
@@ -163,6 +222,31 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
     queue = queue.then(task).catch((error: unknown) => console.error("Signaling event failed:", error));
   };
 
+  // Every event from this connection passes its rate limit first (limits.ts). A refused request is
+  // answered "too-fast" if it expects an answer, and otherwise dropped; events the server does not
+  // know are dropped. A connection that keeps being refused is not a page, and is disconnected.
+  const eventTimes = new Map<string, RecentTimes>();
+  const refusals: RecentTimes = [];
+  socket.use((packet, next) => {
+    // Already cut off: whatever was still on its way is dropped.
+    if (socket.disconnected) return;
+    const [event, payload] = packet;
+    const known = Object.hasOwn(EVENT_LIMITS, event);
+    const limit = known ? EVENT_LIMITS[event as keyof ClientToServerEvents] : null;
+    if (known && (!limit || neverRefused(event, payload, socket.data.member?.media))) return next();
+    if (limit) {
+      const times = eventTimes.get(event) ?? [];
+      eventTimes.set(event, times);
+      if (allowEvent(times, limit.burst, limit.windowMs)) return next();
+      const ack: unknown = packet[packet.length - 1];
+      if (typeof ack === "function") ack({ ok: false, error: "too-fast" });
+    }
+    if (!allowEvent(refusals, REFUSAL_LIMIT, REFUSAL_WINDOW_MS)) {
+      console.warn(`Disconnected ${socket.id}: too many refused events`);
+      socket.disconnect(true);
+    }
+  });
+
   /** Tells the rest of a member's room something, at whichever sockets they are connected on. */
   const notifyRoom = (member: Member, send: (to: ReturnType<AppServer["to"]>) => void) => {
     for (const m of others(member)) if (m.socketId) send(io.to(m.socketId));
@@ -170,6 +254,24 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
 
   /** A member's current connection, while they have one. */
   const socketOf = (member: Member) => (member.socketId ? (io.of("/").sockets.get(member.socketId) ?? null) : null);
+
+  /** Tells a room's host and moderators who is waiting to join it now. */
+  const sendWaitingList = (roomId: RoomId) => {
+    const waiting = waitingIn(roomId);
+    for (const m of rooms.get(roomId)?.values() ?? [])
+      if (canAdmit(m.role)) socketOf(m)?.emit("waitingList", { waiting });
+  };
+
+  /** Takes a connection out of the waiting room, if it is waiting, and tells the room's admitters. */
+  const stopWaiting = (s: AppSocket) => {
+    const waiter = s.data.waiting;
+    if (!waiter) return;
+    s.data.waiting = undefined;
+    const waiting = waitingRooms.get(waiter.roomId);
+    if (!waiting?.delete(waiter.person.id)) return;
+    if (waiting.size === 0) waitingRooms.delete(waiter.roomId);
+    sendWaitingList(waiter.roomId);
+  };
 
   /**
    * Runs a change to a member, then tells the rest of the room if it changed what they see. Returns
@@ -181,6 +283,9 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
     const after = asParticipant(member);
     if (sameParticipant(before, after)) return false;
     if (before.audio !== after.audio) syncMicrophone(member);
+    // Becoming host or moderator shows who is waiting; stopping hides it.
+    if (before.role !== after.role && canAdmit(before.role) !== canAdmit(after.role))
+      socketOf(member)?.emit("waitingList", { waiting: waitingFor(member) });
     notifyRoom(member, (to) => to.emit("participantUpdated", after));
     return true;
   };
@@ -205,6 +310,14 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
       roomRules.delete(member.roomId);
       closeRouter(member.roomId);
       forgetChat(member.roomId);
+      // Nobody is left to let the people waiting in: they ask again, and the first back starts afresh.
+      for (const waiter of waitingRooms.get(member.roomId)?.values() ?? []) {
+        const theirs = io.of("/").sockets.get(waiter.socketId);
+        if (theirs?.data.waiting !== waiter) continue;
+        theirs.data.waiting = undefined;
+        theirs.emit("waitingReset");
+      }
+      waitingRooms.delete(member.roomId);
     }
     notifyRoom(member, (to) => to.emit("peerLeft", { id: member.id, reason }));
     // The host left for good: the role passes on (roles.ts says to whom).
@@ -217,91 +330,29 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
     }
   };
 
-  /** Attaches this socket to a member, detaching any socket the member had before. */
-  const attach = (member: Member) => {
+  /**
+   * Attaches a socket (this one, or one being admitted from the waiting room) to a member, detaching
+   * any socket the member had before.
+   */
+  const attach = (member: Member, s: AppSocket = socket) => {
     clearTimeout(member.graceTimer);
     member.graceTimer = undefined;
-    if (member.socketId && member.socketId !== socket.id) {
+    if (member.socketId && member.socketId !== s.id) {
       const previous = io.of("/").sockets.get(member.socketId);
       if (previous) previous.data.member = undefined;
     }
-    member.socketId = socket.id;
-    socket.data.member = member;
+    member.socketId = s.id;
+    s.data.member = member;
   };
 
-  const join = async (payload: Parameters<ClientToServerEvents["joinRoom"]>[0], ack: unknown) => {
-    // A client that sends no callback can still join; it just gets no reply.
-    const reply = (result: JoinResult) => (typeof ack === "function" ? ack(result) : undefined);
-    const roomId = payload?.roomId;
-    if (!isRoomId(roomId)) return reply({ ok: false, error: "invalid-room" });
-    const claims: JoinClaims | null = await verifyJoinToken(payload?.token);
-    if (claims?.roomId !== roomId) return reply({ ok: false, error: "invalid-token" });
-    // The room's media router, made now if this is the first person in. Another join may close it
-    // meanwhile (its room emptied as it left), so ask until the one we get is open. From here to the
-    // reply nothing waits, so it stays open.
-    let router = await routerFor(roomId);
-    while (router.closed) router = await routerFor(roomId);
-    // The connection closed while we waited; its disconnect has nothing to clean up, apart from a
-    // router made for a room nobody is in.
-    if (!socket.connected) {
-      if (!rooms.has(roomId)) closeRouter(roomId);
-      return;
-    }
-    const media = isMediaState(payload?.media) ? { audio: payload.media.audio, video: payload.media.video } : null;
-    const welcome = (member: Member) =>
-      reply({
-        ok: true,
-        self: asParticipant(member),
-        peers: others(member).map(asParticipant),
-        rtc: rtcConfigFor(config.ice, member.id),
-        router: member.router.rtpCapabilities as unknown as MediasoupObject,
-        producers: producersOf(others(member)),
-        activeSpeaker: speakerIn(member),
-        chat: chatHistory(member.roomId),
-        locked: roomRules.get(member.roomId)?.locked ?? false,
-        resume: member.resume,
-      });
-    /** The name and account come from the token; the browser cannot choose them. */
-    const identify = (member: Member) => {
-      member.name = claims.name;
-      member.userId = claims.userId;
-      member.creator = claims.creator;
-      // Muted by someone else: rejoining does not turn the microphone back on; only they can.
-      if (media) member.media = member.mutedBy ? { ...media, audio: false } : media;
-    };
-
-    // Already in this room on this connection: nothing changes.
-    const current = socket.data.member;
-    if (current?.roomId === roomId) return welcome(current);
-
-    // Coming back after a dropped connection: same identity, and the others just see them reconnected.
-    const returning = typeof payload?.resume === "string" ? byResume.get(payload.resume) : undefined;
-    if (returning?.roomId === roomId) {
-      if (current) remove(current, "left");
-      update(returning, () => {
-        attach(returning);
-        identify(returning);
-      });
-      // Muted while away: tell their page before it handles the join, so it does not unmute them.
-      if (returning.mutedBy)
-        socket.emit("selfUpdated", {
-          self: asParticipant(returning),
-          change: { kind: "muted", by: returning.mutedBy },
-        });
-      return welcome(returning);
-    }
-
-    // Removed accounts stay out, and a locked meeting lets nobody new in, apart from its creator.
-    const rules = roomRules.get(roomId);
-    if (rules && !claims.creator) {
-      if (claims.userId && rules.removed.has(claims.userId)) return reply({ ok: false, error: "removed" });
-      if (rules.locked) return reply({ ok: false, error: "locked" });
-    }
-
-    // Members whose connection is down still hold their place until their grace period ends.
-    const limit = config.maxRoomSize;
-    if ((rooms.get(roomId)?.size ?? 0) >= limit) return reply({ ok: false, error: "room-full", limit });
-
+  /**
+   * Makes a connection a new member of a room and tells the room. Used by a join, and by admitting
+   * someone from the waiting room (then `s` is their connection, not this one). Nothing in here waits,
+   * so the room cannot change under it.
+   */
+  const enter = (s: AppSocket, claims: JoinClaims, media: MediaState | null, router: Router): Member => {
+    const roomId = claims.roomId;
+    const current = s.data.member;
     if (current) remove(current, "left");
     if (!roomRules.has(roomId)) roomRules.set(roomId, newRoomRules());
     const inRoom = [...(rooms.get(roomId)?.values() ?? [])];
@@ -332,15 +383,111 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
     if (!rooms.has(roomId)) rooms.set(roomId, new Map());
     rooms.get(roomId)!.set(member.id, member);
     byResume.set(member.resume, member);
-    attach(member);
+    attach(member, s);
     notifyRoom(member, (to) => to.emit("peerJoined", asParticipant(member)));
-    welcome(member);
+    return member;
+  };
+
+  const join = async (payload: Parameters<ClientToServerEvents["joinRoom"]>[0], ack: unknown) => {
+    // A client that sends no callback can still join; it just gets no reply.
+    const reply = (result: JoinResult) => (typeof ack === "function" ? ack(result) : undefined);
+    const roomId = payload?.roomId;
+    if (!isRoomId(roomId)) return reply({ ok: false, error: "invalid-room" });
+    const claims: JoinClaims | null = await verifyJoinToken(payload?.token);
+    if (claims?.roomId !== roomId) return reply({ ok: false, error: "invalid-token" });
+    // The room's media router, made now if this is the first person in. Another join may close it
+    // meanwhile (its room emptied as it left), so ask until the one we get is open. From here to the
+    // reply nothing waits, so it stays open.
+    let router = await routerFor(roomId);
+    while (router.closed) router = await routerFor(roomId);
+    // The connection closed while we waited; its disconnect has nothing to clean up, apart from a
+    // router made for a room nobody is in.
+    if (!socket.connected) {
+      if (!rooms.has(roomId)) closeRouter(roomId);
+      return;
+    }
+    const media = isMediaState(payload?.media) ? { audio: payload.media.audio, video: payload.media.video } : null;
+    const welcome = (member: Member) => reply(joinSuccess(member));
+    /** The name and account come from the token; the browser cannot choose them. */
+    const identify = (member: Member) => {
+      member.name = claims.name;
+      member.userId = claims.userId;
+      member.creator = claims.creator;
+      // Muted by someone else: rejoining does not turn the microphone back on; only they can.
+      if (media) member.media = member.mutedBy ? { ...media, audio: false } : media;
+    };
+
+    // Already in this room on this connection, or already waiting to be let in: nothing changes.
+    const current = socket.data.member;
+    if (current?.roomId === roomId) return welcome(current);
+    if (socket.data.waiting?.roomId === roomId) return reply({ ok: "waiting" });
+
+    // Coming back after a dropped connection: same identity, and the others just see them reconnected.
+    const resume = payload?.resume;
+    const returning = typeof resume === "string" && resume.length <= 64 ? byResume.get(resume) : undefined;
+    if (returning?.roomId === roomId) {
+      stopWaiting(socket);
+      if (current) remove(current, "left");
+      update(returning, () => {
+        attach(returning);
+        identify(returning);
+      });
+      // Muted while away: tell their page before it handles the join, so it does not unmute them.
+      if (returning.mutedBy)
+        socket.emit("selfUpdated", {
+          self: asParticipant(returning),
+          change: { kind: "muted", by: returning.mutedBy },
+        });
+      return welcome(returning);
+    }
+
+    // Removed accounts stay out, and a locked meeting lets nobody new in, apart from its creator.
+    const rules = roomRules.get(roomId);
+    if (rules && !claims.creator) {
+      if (claims.userId && rules.removed.has(claims.userId)) return reply({ ok: false, error: "removed" });
+      if (rules.locked) return reply({ ok: false, error: "locked" });
+    }
+
+    // Members whose connection is down still hold their place until their grace period ends.
+    const limit = config.maxRoomSize;
+    const size = rooms.get(roomId)?.size ?? 0;
+    if (size >= limit) return reply({ ok: false, error: "room-full", limit });
+    // The whole server is at capacity. Someone moving here from another room already holds a place.
+    if (serverFull(current ? 1 : 0)) return reply({ ok: false, error: "server-full" });
+
+    // Asking for another room (or none) replaces any request this connection was waiting on.
+    stopWaiting(socket);
+
+    if (mustWait(claims, size === 0, rules)) {
+      const waiting = waitingRooms.get(roomId) ?? new Map<string, Waiter>();
+      if (waiting.size >= WAITING_ROOM_LIMIT) return reply({ ok: false, error: "waiting-full" });
+      // Waiting for one meeting means leaving any other.
+      if (current) {
+        socket.data.member = undefined;
+        remove(current, "left");
+      }
+      const waiter: Waiter = {
+        person: { id: randomUUID(), name: claims.name, guest: claims.userId === null, since: Date.now() },
+        roomId,
+        socketId: socket.id,
+        claims,
+        media,
+      };
+      waiting.set(waiter.person.id, waiter);
+      waitingRooms.set(roomId, waiting);
+      socket.data.waiting = waiter;
+      sendWaitingList(roomId);
+      return reply({ ok: "waiting" });
+    }
+
+    welcome(enter(socket, claims, media, router));
   };
 
   socket.on("joinRoom", (payload, ack) => inOrder(() => join(payload, ack)));
 
   socket.on("leaveRoom", () =>
     inOrder(() => {
+      stopWaiting(socket);
       const { member } = socket.data;
       if (!member) return;
       socket.data.member = undefined;
@@ -509,8 +656,65 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
     }),
   );
 
+  // --- Waiting room. The host decides whether everyone waits; the host and moderators let people in.
+
+  socket.on(
+    "setWaitingRoom",
+    moderation<{ on: boolean }>((member, { on }) => {
+      if (typeof on !== "boolean") return "invalid";
+      if (member.role !== "host") return "not-allowed";
+      const rules = roomRules.get(member.roomId)!;
+      // Turning it off lets nobody in by itself: whoever is waiting still needs an answer.
+      if (rules.waitingRoom === on) return;
+      rules.waitingRoom = on;
+      for (const m of rooms.get(member.roomId)?.values() ?? [])
+        socketOf(m)?.emit("waitingRoomChanged", { on, by: member.name });
+    }),
+  );
+
+  /**
+   * The person a request names, if they are waiting for the sender's room (never another room's), with
+   * the connection they wait on. One whose connection has gone is dropped from the list.
+   */
+  const waiterFor = (member: Member, id: unknown): { waiter: Waiter; s: AppSocket } | ModerationError => {
+    if (typeof id !== "string") return "invalid";
+    if (!canAdmit(member.role)) return "not-allowed";
+    const waiter = waitingRooms.get(member.roomId)?.get(id);
+    if (!waiter) return "not-found";
+    const s = io.of("/").sockets.get(waiter.socketId);
+    if (s?.data.waiting === waiter) return { waiter, s };
+    waitingRooms.get(member.roomId)?.delete(id);
+    sendWaitingList(member.roomId);
+    return "not-found";
+  };
+
+  socket.on(
+    "admitParticipant",
+    moderation<{ id: string }>((member, { id }) => {
+      const found = waiterFor(member, id);
+      if (typeof found === "string") return found;
+      if ((rooms.get(member.roomId)?.size ?? 0) >= config.maxRoomSize) return "room-full";
+      if (serverFull()) return "server-full";
+      const { waiter, s } = found;
+      stopWaiting(s);
+      // They join on the room's router, which is open while the sender is in the room.
+      s.emit("admitted", joinSuccess(enter(s, waiter.claims, waiter.media, member.router)));
+    }),
+  );
+
+  socket.on(
+    "denyParticipant",
+    moderation<{ id: string }>((member, { id }) => {
+      const found = waiterFor(member, id);
+      if (typeof found === "string") return found;
+      stopWaiting(found.s);
+      found.s.emit("denied", { by: member.name });
+    }),
+  );
+
   socket.on("disconnect", () =>
     inOrder(() => {
+      stopWaiting(socket);
       const { member } = socket.data;
       if (!member || member.socketId !== socket.id) return;
       // Keep their place for a while: most drops are a brief network blip. The others see "reconnecting".

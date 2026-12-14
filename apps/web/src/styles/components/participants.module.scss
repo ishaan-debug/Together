@@ -146,3 +146,51 @@ button.danger {
   margin: 4px 10px 6px;
   white-space: normal;
 }
+
+// People asking to join, shown to the host and moderators above everyone in the meeting.
+.waiting {
+  margin: 4px 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background-color: #fff3cd;
+
+  h3 {
+    margin: 0 0 4px;
+    font-size: 0.95em;
+  }
+
+  .person {
+    flex-wrap: nowrap;
+    padding: 6px 0;
+    border-top-color: rgba(0, 0, 0, 0.08);
+  }
+}
+
+.inMeeting {
+  margin: 0 0 4px;
+  font-size: 0.95em;
+}
+
+// Undo the global button look for the small Admit and Deny buttons.
+button.admit,
+button.deny {
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  box-shadow: none;
+  transform: none;
+  font: inherit;
+  font-size: 0.9em;
+}
+
+button.admit {
+  border: 1px solid #000;
+  background-color: #000;
+  color: #fff;
+}
+
+button.deny {
+  border: 1px solid rgba(0, 0, 0, 0.3);
+  background: transparent;
+  color: #b00;
+}

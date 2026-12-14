@@ -10,8 +10,11 @@
 //     keeps it.
 //
 // Who may act on whom (muting, lowering a hand, removing): the host on anyone else; a moderator on
-// participants only. Only the host changes roles or locks the meeting. Nobody acts on themselves
-// this way: their own controls do that.
+// participants only. Only the host changes roles, locks the meeting or switches the waiting room on.
+// Nobody acts on themselves this way: their own controls do that.
+//
+// Who waits to be let in (mustWait): guests always, everyone while the waiting room is on. The host
+// and moderators admit or deny them (canAdmit).
 //
 // Roles, the lock and the list of removed accounts last as long as the meeting is open (in memory),
 // like everything else about a room.
@@ -36,9 +39,26 @@ export type RoomRules = {
   removed: Set<string>;
   /** The host was handed the role by the previous host, so the creator joining does not take it back. */
   hostByChoice: boolean;
+  /** Everyone asks to join, not only guests (the host's choice; off when the meeting starts). */
+  waitingRoom: boolean;
 };
 
-export const newRoomRules = (): RoomRules => ({ locked: false, removed: new Set(), hostByChoice: false });
+export const newRoomRules = (): RoomRules => ({
+  locked: false,
+  removed: new Set(),
+  hostByChoice: false,
+  waitingRoom: false,
+});
+
+/**
+ * Whether someone joining must wait to be let in: guests always, and everyone while the waiting room is
+ * on. Never the meeting's creator, nor the first person into an empty meeting (nobody could let them in).
+ */
+export const mustWait = (
+  newcomer: { creator: boolean; userId: string | null },
+  roomIsEmpty: boolean,
+  rules: RoomRules | undefined,
+): boolean => !roomIsEmpty && !newcomer.creator && (newcomer.userId === null || (rules?.waitingRoom ?? false));
 
 /**
  * The role of someone joining a room with these members (in the order they joined), and the host

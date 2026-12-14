@@ -2,7 +2,8 @@ import { createServer } from "node:http";
 import cookieParser from "cookie-parser";
 import cors from "cors";
 import express from "express";
-import { Server } from "socket.io";
+import { ipKeyGenerator } from "express-rate-limit";
+import { Server, type Socket } from "socket.io";
 import type { ClientToServerEvents, ServerToClientEvents } from "@together/shared";
 
 import { authRouter } from "./auth/routes.js";
@@ -12,6 +13,7 @@ import { checkDatabase, databaseIsUp, DatabaseNotReadyError, describeUrl, pool }
 import { apiErrorHandler } from "./http.js";
 import { describeMediaServer, startMediaServer } from "./media/sfu.js";
 import { meetingsRouter } from "./meetings/routes.js";
+import { allowConnection } from "./limits.js";
 import { announceActiveSpeakers, registerRoomHandlers, type SocketData } from "./rooms.js";
 
 // Refuse to start without a usable database, with a message that says what to do.
@@ -71,8 +73,32 @@ setInterval(cleanUp, 60 * 60 * 1000).unref();
 
 const server = createServer(app);
 
+const MAX_MESSAGE_BYTES = 64 * 1024;
+
+/**
+ * The caller's address, worked out as Express does for HTTP with "trust proxy" set to
+ * TRUST_PROXY_HOPS: that many hops of X-Forwarded-For, counted from the right, are believed.
+ */
+function clientAddress(handshake: Socket["handshake"]): string {
+  const header = handshake.headers["x-forwarded-for"];
+  const forwarded = (Array.isArray(header) ? header.join(",") : (header ?? ""))
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const chain = [handshake.address, ...forwarded.reverse()];
+  return chain[Math.min(config.trustProxy, chain.length - 1)];
+}
+
 const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(server, {
   cors: { ...corsOptions, methods: ["GET", "POST"] },
+  // The largest thing a page sends is its media capabilities, a few KB (Socket.IO allows 1 MB).
+  maxHttpBufferSize: MAX_MESSAGE_BYTES,
+});
+
+// Too many new connections from one address are refused; the page waits and tries again.
+io.use((socket, next) => {
+  if (allowConnection(ipKeyGenerator(clientAddress(socket.handshake)))) return next();
+  next(new Error("too-many-connections"));
 });
 
 announceActiveSpeakers(io);

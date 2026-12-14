@@ -159,6 +159,11 @@ export const config = {
    */
   trustProxy: parseCount("TRUST_PROXY_HOPS", 0, 0),
   /**
+   * New signaling connections allowed from one network address per minute. Each open page makes one,
+   * and another after each network drop; people behind one office or school address share it.
+   */
+  maxConnectionsPerMinute: parseCount("MAX_CONNECTIONS_PER_MINUTE", 60, 1),
+  /**
    * How long someone whose connection dropped keeps their place in a room. If they reconnect in
    * time, the other person is never told they left; otherwise they are told "lost their connection".
    */
@@ -169,6 +174,15 @@ export const config = {
    * browser's download and decoding limit this, not the server.
    */
   maxRoomSize: parseCount("MAX_ROOM_SIZE", 10, 2),
+  /**
+   * The most people in meetings on this server at once, across every room, counting anyone whose place
+   * is kept while they reconnect (people in waiting rooms get no media and are not counted). Set it
+   * from what the server can carry: each person sends at most maxIncomingBitrate (1.5 Mbit/s) and,
+   * until simulcast, receives everyone else's video, so a full room of n costs about n × 1.5 Mbit/s in
+   * and n × (n − 1) × 1.5 Mbit/s out. The default, 50, is five full rooms of 10: about 75 in and 675
+   * out, which leaves headroom on a 1 Gbit/s link.
+   */
+  maxServerUsers: parseCount("MAX_SERVER_USERS", 50, 2),
   media: {
     /**
      * mediasoup worker processes; each uses at most one CPU core, and rooms are spread across them.

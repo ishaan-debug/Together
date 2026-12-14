@@ -7,7 +7,7 @@ import type {
   ChatMessage,
   ClientToServerEvents,
   JoinError,
-  JoinResult,
+  JoinSuccess,
   LeaveReason,
   MediaState,
   ModerationError,
@@ -22,6 +22,7 @@ import type {
   RoomId,
   SelfChange,
   ServerToClientEvents,
+  WaitingPerson,
 } from "@together/shared";
 
 import { useAuth } from "@/contexts/AuthContext";
@@ -43,21 +44,32 @@ const REJOIN_RETRY_MS = 3000;
 // Socket.IO reconnects by itself after a drop; the provider then rejoins the room (see onConnect).
 let socket: SignalingSocket | null = null;
 function getSocket() {
-  socket ??= io(SERVER_URL);
+  if (!socket) {
+    const s = io(SERVER_URL);
+    // The server turned the connection away (too many from this network address). Socket.IO does not
+    // try again by itself after that, so wait and try again.
+    s.on("connect_error", () => {
+      if (!s.active) setTimeout(() => s.connect(), REJOIN_RETRY_MS);
+    });
+    socket = s;
+  }
   return socket;
 }
 
 /**
  * Why joining failed: the server's JoinError, or before that, while asking for a join token:
- * "not-found" (no such meeting), "rate-limited" (too many attempts), "offline" (no answer).
+ * "not-found" (no such meeting), "rate-limited" (too many attempts), "offline" (no answer). Or, after
+ * waiting to be let in: "denied" (a host or moderator turned you away).
  */
-export type RoomError = JoinError | "not-found" | "rate-limited" | "offline";
+export type RoomError = JoinError | "not-found" | "rate-limited" | "offline" | "denied";
 
 export type RoomState =
   | { status: "idle" }
   | { status: "joining"; id: RoomId }
+  /** In the waiting room, until a host or moderator lets you in or turns you away. */
+  | { status: "waiting"; id: RoomId }
   | { status: "joined"; id: RoomId }
-  /** `limit`: for "room-full", how many people the meeting holds. `by`: for "removed", who removed you. */
+  /** `limit`: for "room-full", how many people the meeting holds. `by`: for "removed" and "denied", who did it. */
   | { status: "error"; id: RoomId; error: RoomError; limit?: number; by?: string };
 
 /** Someone who left, as the room page tells it. */
@@ -148,6 +160,16 @@ type SocketContextValue = {
   setRole: (id: ParticipantId, role: Role) => Promise<ModerateError | null>;
   /** Lock or unlock the meeting (host only). */
   lockRoom: (locked: boolean) => Promise<ModerateError | null>;
+  /** Whether everyone asks to join (on), or only guests (off). */
+  waitingRoom: boolean;
+  /** Make everyone ask to join, or only guests (host only). */
+  setWaitingRoom: (on: boolean) => Promise<ModerateError | null>;
+  /** Who is asking to join, oldest first. Only the host and moderators are told; empty for everyone else. */
+  waiting: WaitingPerson[];
+  /** Let someone in from the waiting room (host and moderators). */
+  admitParticipant: (id: string) => Promise<ModerateError | null>;
+  /** Turn someone in the waiting room away (host and moderators). */
+  denyParticipant: (id: string) => Promise<ModerateError | null>;
   /** Join a room and call whoever is already there. Needs the camera to be ready. Safe to repeat. */
   joinRoom: (id: RoomId) => void;
   /** Leave the room and close the call, keeping the camera on. Safe to repeat. */
@@ -185,6 +207,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const [lastHand, setLastHand] = useState<HandRaised | null>(null);
   const [locked, setLocked] = useState(false);
   const [lastModeration, setLastModeration] = useState<ModerationNotice | null>(null);
+  const [waitingRoom, setWaitingRoomOn] = useState(false);
+  const [waiting, setWaiting] = useState<WaitingPerson[]>([]);
   // Join tokens are fetched with the signed-in account, so the others see its name (or "Guest").
   const { callApi } = useAuth();
   // Someone who spoke and then left is nobody's active speaker any more.
@@ -211,6 +235,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const mediaStateRef = useRef<MediaState>({ audio: media.audioEnabled, video: media.videoEnabled });
   /** The room we are in, set once the server confirms the join. */
   const roomRef = useRef<RoomId | null>(null);
+  /** The room we are waiting to be let into, while we are in its waiting room. */
+  const waitingRef = useRef<RoomId | null>(null);
   /** Our private token for that room, to keep our place if the connection to the server drops. */
   const resumeRef = useRef<{ roomId: RoomId; token: string } | null>(null);
   /** Increases on every join and leave, so a late reply to an earlier join is ignored. */
@@ -239,7 +265,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
 
   /** Starts sending and receiving through the media server, replacing any earlier session. */
   const startSession = useCallback(
-    (result: Extract<JoinResult, { ok: true }>, mediaStream: MediaStream) => {
+    (result: JoinSuccess, mediaStream: MediaStream) => {
       closeSession();
       const isCurrent = () => sessionRef.current?.session === session;
       const session = createMediaSession({
@@ -270,9 +296,13 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     if (stream) sessionRef.current?.session.replaceTracks(stream);
   }, [stream]);
 
-  /** Applies a successful join: remembers the room, and connects our media unless it still is. */
+  /**
+   * Applies a successful join (or being let in from the waiting room): remembers the room, and connects
+   * our media unless it still is.
+   */
   const applyJoin = useCallback(
-    (id: RoomId, result: Extract<JoinResult, { ok: true }>) => {
+    (id: RoomId, result: JoinSuccess) => {
+      waitingRef.current = null;
       roomRef.current = id;
       resumeRef.current = { roomId: id, token: result.resume };
       setRoom({ status: "joined", id });
@@ -283,6 +313,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       // history is gone there, but the messages we already have stay on this page.
       setChat((current) => mergeChat(current, result.chat));
       setLocked(result.locked);
+      setWaitingRoomOn(result.waitingRoom);
+      setWaiting(result.waiting);
       if (result.peers.length > 0) setLastLeft(null);
       // Muted or turned the camera off while the join was on its way.
       const { audio, video } = mediaStateRef.current;
@@ -325,6 +357,12 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
             if (attempt !== joinAttemptRef.current) return;
             if (err) return onFailure("offline");
             if (!result.ok) return onFailure(result.error, result.limit);
+            if (result.ok === "waiting") {
+              // The answer comes later, as admitted, denied or waitingReset.
+              waitingRef.current = id;
+              setRoom({ status: "waiting", id });
+              return;
+            }
             applyJoin(id, result);
           },
         );
@@ -391,7 +429,29 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       setPeers([]);
       setChat([]);
       setReactions([]);
+      setWaiting([]);
       setRoom({ status: "error", id, error: "removed", by });
+    };
+    const onWaitingRoomChanged = ({ on, by }: { on: boolean; by: string }) => {
+      if (!roomRef.current) return;
+      setWaitingRoomOn(on);
+      // Only the host switches it, so the host is the one who just did.
+      const who = selfRef.current?.role === "host" ? "You" : by;
+      setLastModeration({ text: `${who} turned the waiting room ${on ? "on" : "off"}` });
+    };
+    const onWaitingList = ({ waiting: list }: { waiting: WaitingPerson[] }) => {
+      if (roomRef.current) setWaiting(list);
+    };
+    const onAdmitted = (result: JoinSuccess) => {
+      const id = waitingRef.current;
+      if (id) applyJoin(id, result);
+    };
+    const onDenied = ({ by }: { by: string }) => {
+      const id = waitingRef.current;
+      if (!id) return;
+      joinAttemptRef.current++;
+      waitingRef.current = null;
+      setRoom({ status: "error", id, error: "denied", by });
     };
     const onRoomLocked = ({ locked: isLocked, by }: { locked: boolean; by: string }) => {
       if (!roomRef.current) return;
@@ -407,21 +467,25 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     };
     // After a dropped connection to the server, Socket.IO reconnects on its own: rejoin the room with a
     // fresh join token and our resume token, so we keep our place. Media goes over its own connections
-    // to the media server and keeps running meanwhile.
+    // to the media server and keeps running meanwhile. Someone who was waiting to be let in asks again
+    // (a waiting place belongs to the connection, so they go to the back), as they do when everyone in
+    // the meeting left while they waited (waitingReset).
     const rejoin = () => {
       clearTimeout(retryTimer);
-      const id = roomRef.current;
+      const id = roomRef.current ?? waitingRef.current;
       if (!id || !s.connected) return;
       void sendJoin(id, (error, limit) => {
-        if (roomRef.current !== id) return;
-        if (error === "offline" || error === "rate-limited") {
+        if ((roomRef.current ?? waitingRef.current) !== id) return;
+        if (error === "offline" || error === "rate-limited" || error === "too-fast") {
           retryTimer = setTimeout(rejoin, REJOIN_RETRY_MS);
           return;
         }
         // Our place was given away (we were gone too long and the room filled up), or the meeting is gone.
         roomRef.current = null;
+        waitingRef.current = null;
         closeSession();
         setChat([]);
+        setWaiting([]);
         setRoom({ status: "error", id, error, limit });
       });
     };
@@ -433,7 +497,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     // Closing or reloading the page: leave now, so the other person is told at once rather than after
     // the reconnect grace period.
     const onPageHide = () => {
-      if (roomRef.current) s.emit("leaveRoom");
+      if (roomRef.current || waitingRef.current) s.emit("leaveRoom");
     };
 
     s.on("peerJoined", onPeerJoined);
@@ -447,6 +511,11 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     s.on("selfUpdated", onSelfUpdated);
     s.on("removed", onRemoved);
     s.on("roomLocked", onRoomLocked);
+    s.on("waitingRoomChanged", onWaitingRoomChanged);
+    s.on("waitingList", onWaitingList);
+    s.on("admitted", onAdmitted);
+    s.on("denied", onDenied);
+    s.on("waitingReset", rejoin);
     s.on("connect", onConnect);
     s.on("disconnect", onDisconnect);
     window.addEventListener("pagehide", onPageHide);
@@ -463,11 +532,16 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       s.off("selfUpdated", onSelfUpdated);
       s.off("removed", onRemoved);
       s.off("roomLocked", onRoomLocked);
+      s.off("waitingRoomChanged", onWaitingRoomChanged);
+      s.off("waitingList", onWaitingList);
+      s.off("admitted", onAdmitted);
+      s.off("denied", onDenied);
+      s.off("waitingReset", rejoin);
       s.off("connect", onConnect);
       s.off("disconnect", onDisconnect);
       window.removeEventListener("pagehide", onPageHide);
     };
-  }, [closeSession, sendJoin]);
+  }, [applyJoin, closeSession, sendJoin]);
 
   const joinRoom = useCallback(
     (id: RoomId) => {
@@ -482,6 +556,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const leaveRoom = useCallback(() => {
     joinAttemptRef.current++;
     roomRef.current = null;
+    waitingRef.current = null;
     resumeRef.current = null;
     closeSession();
     getSocket().emit("leaveRoom");
@@ -493,13 +568,25 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     setReactions([]);
     setLastHand(null);
     setLocked(false);
+    setWaitingRoomOn(false);
+    setWaiting([]);
     setLastModeration(null);
     setRoom({ status: "idle" });
   }, [closeSession]);
 
   /** Sends a moderation request; on success, takes our own state from the reply (handing over host changes it). */
   const moderate = useCallback(
-    <E extends "muteParticipant" | "lowerHand" | "removeParticipant" | "setRole" | "lockRoom">(
+    <
+      E extends
+        | "muteParticipant"
+        | "lowerHand"
+        | "removeParticipant"
+        | "setRole"
+        | "lockRoom"
+        | "setWaitingRoom"
+        | "admitParticipant"
+        | "denyParticipant",
+    >(
       event: E,
       payload: Parameters<ClientToServerEvents[E]>[0],
     ) => {
@@ -524,6 +611,9 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const removeParticipant = useCallback((id: ParticipantId) => moderate("removeParticipant", { id }), [moderate]);
   const setRole = useCallback((id: ParticipantId, role: Role) => moderate("setRole", { id, role }), [moderate]);
   const lockRoom = useCallback((isLocked: boolean) => moderate("lockRoom", { locked: isLocked }), [moderate]);
+  const setWaitingRoom = useCallback((on: boolean) => moderate("setWaitingRoom", { on }), [moderate]);
+  const admitParticipant = useCallback((id: string) => moderate("admitParticipant", { id }), [moderate]);
+  const denyParticipant = useCallback((id: string) => moderate("denyParticipant", { id }), [moderate]);
 
   const react = useCallback((emoji: Reaction) => {
     const s = getSocket();
@@ -538,10 +628,13 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const raiseHand = useCallback((raised: boolean) => {
     const roomId = roomRef.current;
     if (!roomId) return;
-    // Shown at once; the server's reply then gives the time it went up, by its clock.
+    // Shown at once; the server's reply then gives the time it went up, by its clock. Refused (raising
+    // it too often), it goes back down.
     setSelf((current) => current && { ...current, hand: raised ? (current.hand ?? Date.now()) : null });
     getSocket().emit("raiseHand", { raised }, (reply) => {
-      if (reply.ok && roomRef.current === roomId) setSelf(reply.self);
+      if (roomRef.current !== roomId) return;
+      if (reply.ok) setSelf(reply.self);
+      else if (reply.error === "too-fast") setSelf((current) => current && { ...current, hand: null });
     });
   }, []);
 
@@ -597,6 +690,11 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         removeParticipant,
         setRole,
         lockRoom,
+        waitingRoom,
+        setWaitingRoom,
+        waiting,
+        admitParticipant,
+        denyParticipant,
         joinRoom,
         leaveRoom,
         hangUp,

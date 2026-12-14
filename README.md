@@ -115,6 +115,11 @@ start page ("There's no meeting with that code") or on the meeting page ("This m
   neither is accepted in place of the other.
 - Starting meetings, and looking up codes that are not meetings, are rate-limited per network address,
   which makes guessing codes impractical.
+- **Signaling limits:** every event a page sends has a rate limit (`apps/signaling/src/limits.ts`), set
+  well above what a page needs; past it the reply is `too-fast`. Leaving, turning your microphone or
+  camera off, and lowering your hand are never refused. Unknown events are dropped, a connection that
+  keeps being refused is disconnected, messages over 64 KB close the connection, and new connections are
+  limited per network address (`MAX_CONNECTIONS_PER_MINUTE`, default 60).
 - The API is in `apps/signaling/src/meetings/routes.ts`; the types are in `packages/shared/src/meetings.ts`.
 
 ### Who is in the meeting
@@ -140,6 +145,9 @@ a tile with the invite link takes the others' place.
 - **Room limit:** meetings hold up to 10 people (`MAX_ROOM_SIZE`). After that, newcomers are told the
   meeting is full and how many it holds. The limit is there because each browser receives everyone's
   video at full quality until simulcast (roadmap 3.3).
+- **Server limit:** one server holds up to 50 people in meetings at once (`MAX_SERVER_USERS`), across
+  all meetings. After that, newcomers are told the service is busy. Set it from the server's bandwidth:
+  a full room of *n* costs about *n* × (*n* − 1) × 1.5 Mbit/s going out (see `apps/signaling/.env.example`).
 - **When someone leaves,** the others see "Alice left" (or "lost their connection") for a few seconds,
   and the grid closes up.
 
@@ -220,15 +228,41 @@ show on the tiles and in **People**.
   A signed-in account can't come back while the meeting is open. A guest can (a new tab is a new
   guest, so they can't be recognised): lock the meeting to keep them out.
 - **Lock** (host, from People): newcomers see "This meeting is locked". People reconnecting within the
-  grace period, and the creator's account, still get in. Letting people ask to come in is the waiting
-  room (roadmap 2.8).
-- Roles, the lock and removed accounts are kept in memory and forgotten when the meeting empties.
-  Assigning co-hosts in advance comes with scheduled meetings (roadmap 3.5).
+  grace period, and the creator's account, still get in. People already in the waiting room stay there
+  and can still be admitted.
+- Roles, the lock, the waiting room setting and removed accounts are kept in memory and forgotten when
+  the meeting empties. Assigning co-hosts in advance comes with scheduled meetings (roadmap 3.5).
 - **API:** `muteParticipant`, `lowerHand`, `removeParticipant` (each `{ id }`), `setRole({ id, role })` and
   `lockRoom({ locked })`. Each replies `ok` with your own state, or `not-in-room`, `invalid`,
   `not-found` or `not-allowed`. The person affected gets `selfUpdated` (or `removed`); everyone gets
   `participantUpdated`, `peerLeft` with reason `removed`, or `roomLocked`. Joining can fail with
   `locked` or `removed`.
+
+### Waiting room
+
+Some people ask to join instead of walking in, and wait until the host or a moderator lets them in.
+
+- **Who waits** (rules in `apps/signaling/src/roles.ts`, `mustWait`): guests always. Signed-in accounts
+  only while the host has turned on **Everyone asks to join** (in People; off when a meeting starts).
+  Never the meeting's creator, someone reconnecting to a place they hold, or the first person into an
+  empty meeting, since nobody could let them in.
+- **While waiting** the page says "Asking to join…". Someone waiting gets nothing from the meeting (no
+  media, chat or participant list), and only the host and moderators see them.
+- **The host and moderators** see "Alice is asking to join. Review" above the control bar and a count on
+  the People button. People lists everyone waiting, oldest first, with **Admit** and **Deny**. Admitting
+  into a full meeting is refused. Becoming moderator shows the list; losing the role hides it.
+- **Denied** people see "You weren't let in" and can ask again.
+- A waiting place belongs to the connection. If it drops, or the page closes, the request goes, and
+  coming back asks again at the back of the list. If everyone in the meeting leaves, the people waiting
+  are told (`waitingReset`) and ask again automatically; the first one back starts the meeting afresh as
+  host. Turning the setting off doesn't admit anyone already waiting.
+- At most 50 people (`WAITING_ROOM_LIMIT`) can wait for one meeting; more get `waiting-full`.
+- **API:** `joinRoom` replies `{ ok: "waiting" }`. The answer comes later as `admitted` (the same success
+  shape as a join reply), `denied({ by })` or `waitingReset`. `admitParticipant({ id })` and
+  `denyParticipant({ id })` (host and moderators; `id` from the waiting list) and
+  `setWaitingRoom({ on })` (host) reply like the moderation events. Admitting can also fail with
+  `room-full`. The host and moderators get `waitingList({ waiting })` whenever it changes, and the join
+  reply carries `waitingRoom` and `waiting`. Everyone gets `waitingRoomChanged({ on, by })`.
 
 ### Media server (SFU)
 

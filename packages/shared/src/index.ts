@@ -107,6 +107,12 @@ export function isRole(value: unknown): value is Role {
 export const canModerate = (actor: { id: string; role: Role }, target: { id: string; role: Role }): boolean =>
   actor.id !== target.id && (actor.role === "host" || (actor.role === "moderator" && target.role === "participant"));
 
+/** Whether someone with this role may admit and deny people in the waiting room: the host and moderators. */
+export const canAdmit = (role: Role): boolean => role === "host" || role === "moderator";
+
+/** How many people may wait to join one meeting at a time; more are refused ("waiting-full"). */
+export const WAITING_ROOM_LIMIT = 50;
+
 /** What a role is called on screen. */
 export const ROLE_NAMES: Record<Role, string> = { host: "Host", moderator: "Moderator", participant: "Participant" };
 

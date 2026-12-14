@@ -31,7 +31,7 @@ const PREVIEW_MS = 5000;
 
 /** The call's control bar: microphone, camera, people, chat, reactions and hand, device settings and hang up. */
 const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDivElement | null> }) => {
-  const { hangUp, media, peers, chat, self } = useSocketContext();
+  const { hangUp, media, peers, chat, self, waiting } = useSocketContext();
   const handUp = self?.hand != null;
   const { width } = useWindowDimensions();
   // One panel at a time: they open in the same place.
@@ -102,7 +102,7 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
         </button>
         <button
           className={classes.people}
-          aria-label={`People (${count})`}
+          aria-label={waiting.length > 0 ? `People (${count}, ${waiting.length} asking to join)` : `People (${count})`}
           aria-expanded={panel === "people"}
           aria-controls="participants"
           title="See who is in the meeting"
@@ -112,6 +112,12 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
           <span className={classes.count} aria-hidden>
             {count}
           </span>
+          {/* Only the host and moderators are told who is waiting, so only they ever see this. */}
+          {waiting.length > 0 && (
+            <span className={chatClasses.badge} aria-hidden data-testid="waiting-count">
+              {waiting.length}
+            </span>
+          )}
         </button>
         <button
           className={classes.people}
@@ -155,12 +161,22 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
       {panel === "people" && <Participants onClose={close} />}
       {panel === "reactions" && <Reactions onClose={close} />}
       {chatOpen && <Chat onClose={closeChat} draft={draft} setDraft={setDraft} />}
-      {/* Always there, so screen readers read out each preview as it appears. Clicking one opens the chat. */}
+      {/* Always there, so screen readers read out each preview as it appears. Clicking one opens the chat
+          (or, for someone asking to join, the list of people, to let them in). */}
       <div role="status">
-        {preview && (
-          <button className={chatClasses.preview} data-testid="chat-preview" onClick={() => open("chat")}>
-            <strong>{preview.name}:</strong> {preview.text}
+        {waiting.length > 0 && panel !== "people" ? (
+          <button className={chatClasses.preview} data-testid="waiting-prompt" onClick={() => open("people")}>
+            <strong>
+              {waiting.length === 1 ? `${waiting[0].name} is` : `${waiting.length} people are`} asking to join.
+            </strong>{" "}
+            Review
           </button>
+        ) : (
+          preview && (
+            <button className={chatClasses.preview} data-testid="chat-preview" onClick={() => open("chat")}>
+              <strong>{preview.name}:</strong> {preview.text}
+            </button>
+          )
         )}
       </div>
     </>

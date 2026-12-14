@@ -102,6 +102,26 @@ const JOIN_PROBLEMS: Record<
     text: by ? `${by} removed you from this meeting.` : "A host or moderator removed you from this meeting.",
     canRetry: false,
   }),
+  denied: (_limit, by) => ({
+    title: "You weren't let in",
+    text: `${by ?? "The host"} didn't let you into this meeting. You can ask again.`,
+    canRetry: true,
+  }),
+  "server-full": () => ({
+    title: "The service is busy",
+    text: "Too many people are in meetings right now. Try again in a few minutes.",
+    canRetry: true,
+  }),
+  "too-fast": () => ({
+    title: "Too many attempts",
+    text: "This page tried to join too many times in a short while. Wait a minute, then try again.",
+    canRetry: true,
+  }),
+  "waiting-full": () => ({
+    title: "Too many people are waiting",
+    text: "Lots of people are already asking to join this meeting. Try again in a moment.",
+    canRetry: true,
+  }),
 };
 
 const Call = ({ roomId, pageRef }: { roomId: RoomId; pageRef: RefObject<HTMLDivElement | null> }) => {
@@ -127,7 +147,16 @@ const Call = ({ roomId, pageRef }: { roomId: RoomId; pageRef: RefObject<HTMLDivE
         {room.error !== "offline" && <HomeLink />}
       </Status>
     );
-  } else if (!joined) status = <Status title="Joining…" />;
+  } else if (room.status === "waiting")
+    status = (
+      <Status title="Asking to join…">
+        <span className={classes.spinner} aria-hidden data-testid="waiting-room" />
+        <p>You&apos;ll join as soon as the host or a moderator lets you in.</p>
+        {!serverOnline && <p>Lost the connection to the server. Reconnecting…</p>}
+        <HomeLink />
+      </Status>
+    );
+  else if (!joined) status = <Status title="Joining…" />;
 
   return (
     <>

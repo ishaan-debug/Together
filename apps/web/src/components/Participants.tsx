@@ -11,7 +11,7 @@ import {
   VideoCameraSlash,
   X,
 } from "@phosphor-icons/react";
-import { canModerate, ROLE_NAMES, type Participant, type ParticipantId } from "@together/shared";
+import { canAdmit, canModerate, ROLE_NAMES, type Participant, type ParticipantId } from "@together/shared";
 
 import { useSocketContext, type ModerateError } from "@/contexts/SocketContext";
 import panel from "@/styles/components/panel.module.scss";
@@ -19,7 +19,10 @@ import classes from "@/styles/components/participants.module.scss";
 
 const MODERATION_PROBLEMS: Record<ModerateError, string> = {
   "not-allowed": "You can't do that any more. Your role, or theirs, has changed.",
-  "not-found": "They've left the meeting.",
+  "not-found": "They're not here any more.",
+  "room-full": "The meeting is full. Someone has to leave before anyone else can join.",
+  "server-full": "The service is busy, so nobody else can join right now. Try again in a few minutes.",
+  "too-fast": "You're doing that too quickly. Wait a moment, then try again.",
   "not-in-room": "You're not in the meeting right now.",
   invalid: "Something went wrong. Try again.",
   offline: "Can't reach the server. Check your connection, then try again.",
@@ -28,10 +31,22 @@ const MODERATION_PROBLEMS: Record<ModerateError, string> = {
 /**
  * Everyone in the meeting, with their role, raised hand, microphone, camera and connection, as the
  * server reports them. Raised hands come first, in the order they went up. The host and moderators
- * get a menu of actions on each person they may act on; the host also gets the meeting's lock.
+ * get a menu of actions on each person they may act on, and see who is asking to join, to let them in
+ * or turn them away; the host also gets the meeting's lock and the waiting room switch.
  */
 const Participants = ({ onClose }: { onClose: () => void }) => {
-  const { self, peers, media, locked, lockRoom } = useSocketContext();
+  const {
+    self,
+    peers,
+    media,
+    locked,
+    lockRoom,
+    waitingRoom,
+    setWaitingRoom,
+    waiting,
+    admitParticipant,
+    denyParticipant,
+  } = useSocketContext();
   /** Whose actions menu is open. */
   const [menuFor, setMenuFor] = useState<ParticipantId | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -61,6 +76,7 @@ const Participants = ({ onClose }: { onClose: () => void }) => {
   const raised = all.filter((p) => p.hand !== null).sort((a, b) => a.hand! - b.hand!);
   const everyone = [...raised, ...all.filter((p) => p.hand === null)];
   const isHost = self?.role === "host";
+  const admits = self !== null && canAdmit(self.role);
 
   return (
     <div id="participants" className={panel.panel} role="dialog" aria-label="People in this meeting">
@@ -88,11 +104,55 @@ const Participants = ({ onClose }: { onClose: () => void }) => {
           </p>
         )
       )}
+      {isHost && (
+        <label className={classes.lock}>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={waitingRoom}
+            onChange={(e) => void run(setWaitingRoom(e.target.checked))}
+          />
+          <span>Everyone asks to join</span>
+          <span className={classes.note}>
+            {waitingRoom ? "Everyone waits until they're let in" : "Only guests wait; signed-in people join directly"}
+          </span>
+        </label>
+      )}
       {problem && (
         <p className={classes.problem} role="alert">
           {problem}
         </p>
       )}
+      {admits && waiting.length > 0 && (
+        <section className={classes.waiting} aria-label="Asking to join">
+          <h3>Asking to join ({waiting.length})</h3>
+          <ul className={classes.list}>
+            {waiting.map((w) => (
+              <li key={w.id} className={classes.person} data-testid="waiting-person">
+                <span className={classes.name}>
+                  {w.name}
+                  {w.guest && <span className={classes.note}> · guest</span>}
+                </span>
+                <button
+                  className={classes.admit}
+                  aria-label={`Let ${w.name} in`}
+                  onClick={() => void run(admitParticipant(w.id))}
+                >
+                  Admit
+                </button>
+                <button
+                  className={classes.deny}
+                  aria-label={`Don't let ${w.name} in`}
+                  onClick={() => void run(denyParticipant(w.id))}
+                >
+                  Deny
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {waiting.length > 0 && admits && <h3 className={classes.inMeeting}>In the meeting</h3>}
       <ul className={classes.list}>
         {everyone.map((p) => (
           <li key={p.id} className={classes.person} data-testid="participant" data-participant={p.id}>

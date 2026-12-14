@@ -45,8 +45,12 @@ export type Participant = {
  * missing, forged, expired, or for another room; get a new one from POST /meetings/:code/join.
  * "locked": the host locked the meeting to newcomers. "removed": this account was removed from the
  * meeting and may not come back while it lasts (guests cannot be told apart, so this is accounts only).
+ * "waiting-full": too many people are already waiting to be let in (WAITING_ROOM_LIMIT).
+ * "server-full": the server holds as many people as it can (MAX_SERVER_USERS, across all meetings).
+ * "too-fast": this connection asked to join too many times in a short while; wait and try again.
  */
-export type JoinError = "invalid-room" | "room-full" | "invalid-token" | "locked" | "removed";
+export type JoinError =
+  "invalid-room" | "room-full" | "invalid-token" | "locked" | "removed" | "waiting-full" | "server-full" | "too-fast";
 
 /**
  * "left": they hung up or closed the meeting page. "disconnected": their connection to the server
@@ -105,10 +109,10 @@ export type ConsumerInfo = {
 /**
  * Why a media request failed. "not-in-room": join first. "unknown-transport" / "unknown-producer" /
  * "unknown-consumer": it does not exist (any more), e.g. its owner just left. "invalid": the request
- * was malformed. "failed": the media server refused it.
+ * was malformed. "failed": the media server refused it. "too-fast": too many requests in a short while.
  */
 export type MediaError =
-  "not-in-room" | "unknown-transport" | "unknown-producer" | "unknown-consumer" | "invalid" | "failed";
+  "not-in-room" | "unknown-transport" | "unknown-producer" | "unknown-consumer" | "invalid" | "failed" | "too-fast";
 
 /** The reply to a media request: its result, or why it failed. */
 export type MediaReply<T extends object = object> = ({ ok: true } & T) | { ok: false; error: MediaError };
@@ -148,16 +152,21 @@ export type ReactionError = "not-in-room" | "invalid" | "too-fast";
 export type ReactionReply = { ok: true } | { ok: false; error: ReactionError };
 
 /** The reply to raiseHand: you as the room now sees you (with `hand` set by the server), or why not. */
-export type RaiseHandReply = { ok: true; self: Participant } | { ok: false; error: "not-in-room" | "invalid" };
+export type RaiseHandReply =
+  { ok: true; self: Participant } | { ok: false; error: "not-in-room" | "invalid" | "too-fast" };
 
 // --- Roles and moderation ---------------------------------------------------------------------------
 
 /**
  * Why a moderation request was refused. "not-in-room": join first. "invalid": malformed. "not-found":
- * nobody with that ID is in your room. "not-allowed": your role does not allow it on them (moderators
- * act only on participants; only the host changes roles or locks; nobody does these to themselves).
+ * nobody with that ID is in your room (or, for admitting and denying, waiting to join it). "not-allowed":
+ * your role does not allow it on them (moderators act only on participants; only the host changes roles,
+ * locks or sets the waiting room; nobody does these to themselves). "room-full": admitting someone would
+ * take the meeting past its size limit. "server-full": admitting them would take the server past its
+ * limit on people in meetings at once. "too-fast": too many such requests in a short while.
  */
-export type ModerationError = "not-in-room" | "invalid" | "not-found" | "not-allowed";
+export type ModerationError =
+  "not-in-room" | "invalid" | "not-found" | "not-allowed" | "room-full" | "server-full" | "too-fast";
 
 /** `self` is you after the request: handing over the host role makes you a moderator. */
 export type ModerationReply = { ok: true; self: Participant } | { ok: false; error: ModerationError };
@@ -169,31 +178,56 @@ export type ModerationReply = { ok: true; self: Participant } | { ok: false; err
  */
 export type SelfChange = { kind: "muted" | "hand-lowered" | "role"; by: string | null };
 
+// --- Waiting room -----------------------------------------------------------------------------------
+//
+// Some people ask to join instead of walking in, and wait until a host or moderator admits or denies
+// them: guests always, and everyone else too while the host has the waiting room on. The meeting's
+// creator never waits, nor does someone reconnecting to a place they hold, nor the first person into an
+// empty meeting (there is nobody to ask). Waiting is not being in the room: someone waiting sees and
+// hears nothing, and the room does not see them, apart from its host and moderators.
+
+/** Someone asking to join, as the host and moderators see them. The name comes from their join token. */
+export type WaitingPerson = {
+  /** Made by the server for this request; not a participant ID (they become a participant when admitted). */
+  id: string;
+  name: string;
+  guest: boolean;
+  /** When they started waiting (milliseconds since 1970, the server's clock); the list is in this order. */
+  since: number;
+};
+
+/** A successful join: everything the page needs to be in the meeting. See JoinResult. */
+export type JoinSuccess = {
+  ok: true;
+  self: Participant;
+  peers: Participant[];
+  rtc: RtcConfig;
+  router: MediasoupObject;
+  producers: ProducerInfo[];
+  activeSpeaker: ParticipantId | null;
+  chat: ChatMessage[];
+  locked: boolean;
+  /** Whether everyone (not only guests) asks to join. */
+  waitingRoom: boolean;
+  /** Who is waiting to join, for the host and moderators; empty for everyone else. */
+  waiting: WaitingPerson[];
+  resume: string;
+};
+
 /**
  * The server's reply to joinRoom. On success, `self` is you as the others see you, `peers` lists
  * everyone else in the room (including anyone whose place is kept while they reconnect), `rtc` says
  * how to reach the media server, `router` is the room's media capabilities (load them into the
  * browser's mediasoup Device), `producers` is what the others are already sending, `activeSpeaker` is
  * who spoke last (null before anyone has), `chat` is the room's recent messages, oldest first, `locked` says
- * whether the host locked the meeting to newcomers, and
- * `resume` is a private token: sending it with the next joinRoom after a lost connection keeps your
+ * whether the host locked the meeting to newcomers, `waitingRoom` and `waiting` describe the waiting room,
+ * and `resume` is a private token: sending it with the next joinRoom after a lost connection keeps your
  * place, your identity and your media in the room.
+ * `ok: "waiting"`: you are in the waiting room. The answer comes later, as `admitted` (with this same
+ * success shape), `denied`, or `waitingReset`.
  * A full room's error says how many people it holds (`limit`).
  */
-export type JoinResult =
-  | {
-      ok: true;
-      self: Participant;
-      peers: Participant[];
-      rtc: RtcConfig;
-      router: MediasoupObject;
-      producers: ProducerInfo[];
-      activeSpeaker: ParticipantId | null;
-      chat: ChatMessage[];
-      locked: boolean;
-      resume: string;
-    }
-  | { ok: false; error: JoinError; limit?: number };
+export type JoinResult = JoinSuccess | { ok: "waiting" } | { ok: false; error: JoinError; limit?: number };
 
 export interface ServerToClientEvents {
   /** Someone joined your room. Their media follows as producerAdded. */
@@ -224,6 +258,25 @@ export interface ServerToClientEvents {
   removed: (payload: { by: string }) => void;
   /** The host locked or unlocked the meeting. */
   roomLocked: (payload: { locked: boolean; by: string }) => void;
+
+  // Waiting room.
+
+  /** The host turned the waiting room on (everyone asks to join) or off (only guests do). */
+  waitingRoomChanged: (payload: { on: boolean; by: string }) => void;
+  /**
+   * Who is waiting to join now, oldest first. Sent to the host and moderators whenever it changes, and
+   * (empty) to someone who stops being host or moderator.
+   */
+  waitingList: (payload: { waiting: WaitingPerson[] }) => void;
+  /** You were waiting, and a host or moderator let you in: you are in the meeting now, as after a join. */
+  admitted: (result: JoinSuccess) => void;
+  /** You were waiting, and a host or moderator turned you away. You are no longer waiting. */
+  denied: (payload: { by: string }) => void;
+  /**
+   * You were waiting, and everyone in the meeting left, so nobody can let you in. Ask again: the first
+   * one back in starts the meeting afresh.
+   */
+  waitingReset: () => void;
 }
 
 export interface ClientToServerEvents {
@@ -269,6 +322,12 @@ export interface ClientToServerEvents {
   setRole: (payload: { id: ParticipantId; role: Role }, ack: (reply: ModerationReply) => void) => void;
   /** Lock the meeting to newcomers, or unlock it. Host only. */
   lockRoom: (payload: { locked: boolean }, ack: (reply: ModerationReply) => void) => void;
+  /** Make everyone ask to join (on), or only guests (off). Host only. */
+  setWaitingRoom: (payload: { on: boolean }, ack: (reply: ModerationReply) => void) => void;
+  /** Let someone in from the waiting room (WaitingPerson.id). Host and moderators. */
+  admitParticipant: (payload: { id: string }, ack: (reply: ModerationReply) => void) => void;
+  /** Turn someone in the waiting room away. Host and moderators. */
+  denyParticipant: (payload: { id: string }, ack: (reply: ModerationReply) => void) => void;
 
   // Media requests. Each acts only inside your room, on your own transports, producers and consumers.
 
