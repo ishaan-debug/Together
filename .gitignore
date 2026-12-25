@@ -9,3 +9,10 @@ next-env.d.ts
 
 # Copied from node_modules before dev and build (apps/web/scripts/copy-mediapipe.mjs).
 apps/web/public/mediapipe/
+
+# Project context for people and agents working here: kept on disk, never in the repository.
+docs/ROADMAP.md
+docs/STEERING.md
+AGENTS.md
+CLAUDE.md
+.claude/
