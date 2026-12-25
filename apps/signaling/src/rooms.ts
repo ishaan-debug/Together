@@ -40,6 +40,10 @@ import {
   SHARE_SOURCES,
   WAITING_ROOM_LIMIT,
   type ChatReply,
+  type FileLinkReply,
+  type NotesReply,
+  type ShareFileReply,
+  type UploadReply,
   type JoinSuccess,
   type WaitingPerson,
   type ModerationError,
@@ -62,7 +66,10 @@ import {
 
 import { verifyJoinToken, type JoinClaims } from "./auth/tokens.js";
 import { chatHistory, forgetChat, postChat } from "./chat.js";
+import { confirmUpload, fileSharing, forgetUploads, linkFor, requestUpload } from "./files.js";
+import { editNotes, forgetNotes, notesOf } from "./notes.js";
 import { holdMeeting, releaseMeeting, type ServerLoad } from "./cluster.js";
+import { attended, attendeeLeft, chatSent, roomClosed, roomOpened } from "./meetings/history.js";
 import {
   allowEvent,
   EVENT_LIMITS,
@@ -259,6 +266,8 @@ const joinSuccess = (member: Member): JoinSuccess => ({
   waitingRoom: roomRules.get(member.roomId)?.waitingRoom ?? false,
   waiting: waitingFor(member),
   resume: member.resume,
+  notes: notesOf(member.roomId),
+  files: fileSharing(),
 });
 
 export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
@@ -353,11 +362,15 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
     byResume.delete(member.resume);
     // Their copies on everyone else's side close too (consumerClosed follows peerLeft).
     closeMemberMedia(member.sfu);
+    attendeeLeft(member.roomId, member.id);
     if (room.size === 0) {
+      roomClosed(member.roomId);
       rooms.delete(member.roomId);
       roomRules.delete(member.roomId);
       closeRouter(member.roomId);
       forgetChat(member.roomId);
+      forgetNotes(member.roomId);
+      forgetUploads(member.roomId);
       // Nobody is left to let the people waiting in: they ask again, and the first back starts afresh.
       for (const waiter of waitingRooms.get(member.roomId)?.values() ?? []) {
         const theirs = io.of("/").sockets.get(waiter.socketId);
@@ -432,8 +445,13 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
       network: "good",
       networkPending: null,
     };
-    if (!rooms.has(roomId)) rooms.set(roomId, new Map());
+    if (!rooms.has(roomId)) {
+      rooms.set(roomId, new Map());
+      roomOpened(roomId);
+    }
     rooms.get(roomId)!.set(member.id, member);
+    // Everyone who gets in is in the history, even if their call then fails to connect.
+    attended(roomId, member);
     byResume.set(member.resume, member);
     attach(member, s);
     notifyRoom(member, (to) => to.emit("peerJoined", asParticipant(member)));
@@ -571,9 +589,61 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
       if (!member) return reply({ ok: false, error: "not-in-room" });
       const result = postChat(member.roomId, member, payload);
       if (typeof result === "string") return reply({ ok: false, error: result });
+      chatSent(member.roomId, result, member.userId);
       for (const m of rooms.get(member.roomId)?.values() ?? [])
         if (m.socketId) io.to(m.socketId).emit("chatMessage", result);
       reply({ ok: true, message: result });
+    }),
+  );
+
+  // Files (files.ts). These wait for the database and the storage, so they are not queued with this
+  // connection's other events (a slow storage would hold up muting); each checks membership again
+  // before acting.
+  socket.on("requestUpload", async (payload, ack) => {
+    const reply = (result: UploadReply) => (typeof ack === "function" ? ack(result) : undefined);
+    const { member } = socket.data;
+    if (!member) return reply({ ok: false, error: "not-in-room" });
+    const result = await requestUpload(member, payload);
+    if (typeof result === "string") return reply({ ok: false, error: result });
+    reply({ ok: true, fileId: result.fileId, form: result.form });
+  });
+
+  socket.on("shareFile", async (payload, ack) => {
+    const reply = (result: ShareFileReply) => (typeof ack === "function" ? ack(result) : undefined);
+    const { member } = socket.data;
+    if (!member) return reply({ ok: false, error: "not-in-room" });
+    const file = await confirmUpload(member, payload);
+    if (typeof file === "string") return reply({ ok: false, error: file });
+    // Still in the same meeting after the checks?
+    if (socket.data.member !== member || !rooms.get(member.roomId)?.has(member.id))
+      return reply({ ok: false, error: "not-in-room" });
+    const text = (payload as { text?: unknown } | null)?.text;
+    const result = postChat(member.roomId, member, { text }, Date.now(), file);
+    if (typeof result === "string") return reply({ ok: false, error: result });
+    chatSent(member.roomId, result, member.userId);
+    for (const m of rooms.get(member.roomId)?.values() ?? [])
+      if (m.socketId) io.to(m.socketId).emit("chatMessage", result);
+    reply({ ok: true, message: result });
+  });
+
+  socket.on("fileLink", async (payload, ack) => {
+    const reply = (result: FileLinkReply) => (typeof ack === "function" ? ack(result) : undefined);
+    const { member } = socket.data;
+    if (!member) return reply({ ok: false, error: "not-in-room" });
+    const url = await linkFor(member.roomId, payload);
+    if (url === "invalid" || url === "not-found" || url === "unavailable") return reply({ ok: false, error: url });
+    reply({ ok: true, url });
+  });
+
+  // Notes (notes.ts): everyone else in the room gets the new text; the editor gets the version.
+  socket.on("editNotes", (payload, ack) =>
+    inOrder(() => {
+      const reply = (result: NotesReply) => (typeof ack === "function" ? ack(result) : undefined);
+      const { member } = socket.data;
+      if (!member) return reply({ ok: false, error: "not-in-room" });
+      const { reply: result, changed } = editNotes(member.roomId, payload);
+      if (changed) notifyRoom(member, (to) => to.emit("notesUpdated", { ...changed, by: member.name }));
+      reply(result);
     }),
   );
 

@@ -98,6 +98,58 @@ function parseRedisUrl(raw: string | undefined): string {
 
 const port = parsePort(process.env.PORT, 5000);
 
+// SeaweedFS from compose.yaml, with its development keys (services/seaweedfs-s3.json).
+const DEV_STORAGE = {
+  endpoint: "http://localhost:8333",
+  bucket: "together-dev",
+  accessKeyId: "together",
+  secretAccessKey: "together-dev-storage",
+};
+
+function parseHttpUrl(name: string, raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`Invalid ${name} "${raw}": expected http(s)://…`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:")
+    throw new Error(`Invalid ${name} "${raw}": expected http(s)://…`);
+  return url.toString().replace(/\/$/, "");
+}
+
+/**
+ * S3-compatible storage for files shared in meetings (roadmap 3.7). Optional: without S3_BUCKET in
+ * production, file sharing is off and everything else works. In development it is SeaweedFS from
+ * compose.yaml. S3_ENDPOINT is left out for AWS S3 itself.
+ */
+function parseStorage() {
+  const bucket = process.env.S3_BUCKET?.trim() || (isProduction ? "" : DEV_STORAGE.bucket);
+  if (!bucket) return null;
+  const endpointRaw = process.env.S3_ENDPOINT?.trim() || (isProduction ? "" : DEV_STORAGE.endpoint);
+  const endpoint = endpointRaw ? parseHttpUrl("S3_ENDPOINT", endpointRaw) : null;
+  const accessKeyId = process.env.S3_ACCESS_KEY_ID || (isProduction ? "" : DEV_STORAGE.accessKeyId);
+  const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY || (isProduction ? "" : DEV_STORAGE.secretAccessKey);
+  if (!accessKeyId || !secretAccessKey)
+    throw new Error("S3_BUCKET is set but S3_ACCESS_KEY_ID or S3_SECRET_ACCESS_KEY is not");
+  const publicRaw = process.env.S3_PUBLIC_ENDPOINT?.trim();
+  return {
+    bucket,
+    region: process.env.S3_REGION?.trim() || "us-east-1",
+    /** Where this server reaches the storage; null for AWS S3. */
+    endpoint,
+    /**
+     * Where browsers reach it, if not the same (e.g. the server uses http://minio:9000 inside Docker
+     * and browsers https://files.example.com). Upload forms and download links point here.
+     */
+    publicEndpoint: publicRaw ? parseHttpUrl("S3_PUBLIC_ENDPOINT", publicRaw) : endpoint,
+    accessKeyId,
+    secretAccessKey,
+    /** Bucket in the path (http://host/bucket/key), which local S3 servers need; AWS works either way. */
+    forcePathStyle: (process.env.S3_FORCE_PATH_STYLE ?? "true") !== "false",
+  };
+}
+
 /** Where browsers reach this server's Socket.IO, told to them with each join ticket. */
 function parsePublicUrl(raw: string | undefined): string {
   if (!raw) {
@@ -188,6 +240,11 @@ export const config = {
     createdPerHour: parseCount("MEETINGS_PER_HOUR", 60, 1),
     /** Lookups of codes that are not a meeting, per network address per 15 minutes: stops code guessing. */
     unknownLookupsPer15Min: parseCount("UNKNOWN_MEETING_LOOKUPS_PER_15_MIN", 30, 1),
+    /**
+     * Days a meeting's history (who attended, and its chat) is kept after it ends; older history is
+     * deleted by the hourly clean-up. Archive the database's logs if you need records for longer.
+     */
+    historyRetentionDays: parseCount("HISTORY_RETENTION_DAYS", 90, 1),
   },
   /**
    * Behind a reverse proxy (nginx, a load balancer), how many proxy hops to trust for the client's
@@ -225,6 +282,15 @@ export const config = {
     /** Unique among the servers sharing one Redis. Stable across restarts, so a restart takes its meetings back. */
     serverId: process.env.SERVER_ID?.trim() || `${hostname()}:${port}`,
     publicUrl: parsePublicUrl(process.env.SIGNALING_PUBLIC_URL),
+  },
+  storage: parseStorage(),
+  files: {
+    /** The largest file someone can share in a meeting, in bytes (FILE_MAX_MB, default 25). */
+    maxBytes: parseCount("FILE_MAX_MB", 25, 1) * 1024 * 1024,
+    /** Files one meeting session can hold; more are refused ("too-many"). */
+    perSession: parseCount("FILES_PER_MEETING", 100, 1),
+    /** How long an upload form and a download link work. */
+    linkSeconds: 5 * 60,
   },
   media: {
     /**

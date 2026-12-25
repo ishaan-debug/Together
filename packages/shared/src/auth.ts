@@ -1,5 +1,7 @@
 // The account API between apps/web and apps/signaling (types only; the rules are in index.ts).
 
+import type { Schedule } from "./meetings.js";
+
 /** The signed-in person, as the web app sees them. */
 export type AuthUser = {
   id: string;
@@ -29,11 +31,13 @@ export type ApiErrorCode =
   | "not-signed-in"
   | "too-many-attempts"
   | "meeting-not-found"
+  | "not-your-meeting"
+  | "unavailable"
   | "server-error";
 
 /** Every failed request answers with this. `fields` says which form field is wrong, and why. */
 export type ApiError = {
   error: ApiErrorCode;
   message: string;
-  fields?: Partial<Record<keyof SignupRequest, string>>;
+  fields?: Partial<Record<keyof SignupRequest | keyof Schedule | "title", string>>;
 };

@@ -1,0 +1,84 @@
+@use "../abstracts/mixins";
+
+.reminders {
+  position: fixed;
+  bottom: 16px;
+  left: 16px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+}
+
+.reminder {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 360px;
+  max-width: 100%;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background-color: #fff;
+  color: black;
+  box-shadow: 6px 6px rgba(0, 0, 0, 0.6);
+}
+
+.icon {
+  flex-shrink: 0;
+  font-size: 1.5em;
+  color: #b36b00;
+}
+
+.text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+
+  strong {
+    // The global typography sets line-height 0 on strong; as a clipped block it would vanish.
+    line-height: 1.375em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  span {
+    font-size: 0.9em;
+    color: rgba(0, 0, 0, 0.7);
+  }
+}
+
+.join {
+  padding: 6px 14px;
+  border-radius: 8px;
+  background-color: orange;
+  color: black;
+  font-weight: 600;
+  text-decoration: none;
+
+  &:hover {
+    background-color: black;
+    color: white;
+  }
+}
+
+// Overrides the page's big shadowed button style.
+.close {
+  @include mixins.center;
+  margin: 0;
+  padding: 6px;
+  border: none;
+  box-shadow: none;
+  transform: none;
+  background: none;
+  color: rgba(0, 0, 0, 0.6);
+
+  &:hover,
+  &:active {
+    background: none;
+    color: black;
+    transform: none;
+  }
+}

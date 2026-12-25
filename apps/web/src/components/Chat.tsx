@@ -11,10 +11,11 @@ import {
   type KeyboardEvent,
   type SetStateAction,
 } from "react";
-import { PaperPlaneRight, X } from "@phosphor-icons/react";
-import { CHAT_MESSAGE_MAX_LENGTH, cleanChatText, type ChatMessage } from "@together/shared";
+import { DownloadSimple, FileArrowUp, Paperclip, PaperPlaneRight, X } from "@phosphor-icons/react";
+import { CHAT_MESSAGE_MAX_LENGTH, cleanChatText, type ChatMessage, type FileError } from "@together/shared";
 
-import { useSocketContext, type SendChatError } from "@/contexts/SocketContext";
+import { useSocketContext, type SendChatError, type ShareFileError } from "@/contexts/SocketContext";
+import { formatBytes } from "@/lib/upload";
 import panel from "@/styles/components/panel.module.scss";
 import classes from "@/styles/components/chat.module.scss";
 
@@ -28,6 +29,32 @@ const SEND_PROBLEMS: Record<SendChatError, string> = {
   "too-fast": "You're sending messages too quickly. Wait a moment, then try again.",
   "not-in-room": "Couldn't send while reconnecting. Try again in a moment.",
   offline: "Couldn't send. Check your connection, then try again.",
+};
+
+const shareProblem = (error: ShareFileError, maxBytes: number): string =>
+  ({
+    "too-large": `Files can be up to ${formatBytes(maxBytes)}.`,
+    "too-many": "This meeting already holds as many files as it can.",
+    "too-fast": "You're sharing too quickly. Wait a moment, then try again.",
+    "upload-failed": "The file couldn't be uploaded. Try again.",
+    unavailable: "Files can't be shared right now. Try again later.",
+    offline: "Couldn't share. Check your connection, then try again.",
+    "not-in-room": "Couldn't share while reconnecting. Try again in a moment.",
+    "not-uploaded": "The file couldn't be uploaded. Try again.",
+    "not-found": "The file couldn't be shared. Try again.",
+    invalid: "That file can't be shared.",
+  })[error];
+
+const DOWNLOAD_PROBLEMS: Record<FileError | "offline", string> = {
+  "not-found": "That file is no longer available.",
+  unavailable: "Files can't be downloaded right now. Try again later.",
+  offline: "Couldn't download. Check your connection, then try again.",
+  "not-in-room": "Couldn't download while reconnecting.",
+  "too-fast": "Too many downloads at once. Wait a moment.",
+  invalid: "That file is no longer available.",
+  "too-large": "That file is no longer available.",
+  "too-many": "That file is no longer available.",
+  "not-uploaded": "That file is no longer available.",
 };
 
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
@@ -80,8 +107,11 @@ const Chat = ({
   draft: string;
   setDraft: Dispatch<SetStateAction<string>>;
 }) => {
-  const { chat, self, sendChat, serverOnline } = useSocketContext();
+  const { chat, self, sendChat, serverOnline, files, shareFile, downloadFile } = useSocketContext();
   const [problem, setProblem] = useState<string | null>(null);
+  /** The file being uploaded, and how far along (0–1). */
+  const [uploading, setUploading] = useState<{ name: string; progress: number } | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLOListElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   /** Whether the list was scrolled to the end, so new messages keep it there (but don't yank it back). */
@@ -131,6 +161,29 @@ const Chat = ({
 
   const canSend = serverOnline && cleanChatText(draft) !== null;
 
+  /** Shares the chosen file, with whatever is in the box as its message. */
+  const share = async (file: File | undefined) => {
+    if (fileRef.current) fileRef.current.value = "";
+    if (!file || !files || uploading) return;
+    if (file.size > files.maxBytes) return setProblem(shareProblem("too-large", files.maxBytes));
+    if (file.size === 0) return setProblem("That file is empty.");
+    const text = cleanChatText(draft) ?? "";
+    setProblem(null);
+    setUploading({ name: file.name, progress: 0 });
+    atEndRef.current = true;
+    const error = await shareFile(file, text, (progress) => setUploading({ name: file.name, progress }));
+    setUploading(null);
+    if (error) return setProblem(shareProblem(error, files.maxBytes));
+    // The message went with the file.
+    if (text) setDraft((current) => (cleanChatText(current) === text ? "" : current));
+  };
+
+  const download = async (fileId: string) => {
+    setProblem(null);
+    const error = await downloadFile(fileId);
+    if (error) setProblem(DOWNLOAD_PROBLEMS[error]);
+  };
+
   return (
     <div id="chat" className={`${panel.panel} ${classes.chat}`} role="dialog" aria-label="Chat">
       <div className={panel.header}>
@@ -140,12 +193,19 @@ const Chat = ({
         </button>
       </div>
       <p className={classes.note}>
-        Messages go to everyone in the meeting, including people who join later. They are deleted when the meeting ends.
+        Messages{files ? " and files" : ""} go to everyone in the meeting, including people who join later. Signed-in
+        attendees can see them in their meeting history for 90 days.
       </p>
       <ol ref={listRef} className={classes.messages} role="log" aria-label="Messages" onScroll={onScroll}>
         {chat.length === 0 && <li className={classes.empty}>No messages yet.</li>}
         {chat.map((m, i) => (
-          <Message key={m.id} message={m} mine={m.from === self?.id} previous={chat[i - 1]} />
+          <Message
+            key={m.id}
+            message={m}
+            mine={m.from === self?.id}
+            previous={chat[i - 1]}
+            onDownload={(id) => void download(id)}
+          />
         ))}
       </ol>
       <form className={classes.form} onSubmit={send}>
@@ -166,11 +226,38 @@ const Chat = ({
           }}
           onKeyDown={onKeyDown}
         />
+        {files && (
+          <>
+            <input
+              ref={fileRef}
+              type="file"
+              className={classes.visuallyHidden}
+              id="chat-file"
+              tabIndex={-1}
+              onChange={(e) => void share(e.target.files?.[0])}
+            />
+            <button
+              type="button"
+              className={classes.attach}
+              aria-label={`Share a file (up to ${formatBytes(files.maxBytes)})`}
+              title={`Share a file (up to ${formatBytes(files.maxBytes)})`}
+              disabled={!serverOnline || uploading !== null}
+              onClick={() => fileRef.current?.click()}
+            >
+              <Paperclip weight="bold" />
+            </button>
+          </>
+        )}
         <button type="submit" className={classes.send} aria-label="Send message" disabled={!canSend}>
           <PaperPlaneRight weight="bold" />
         </button>
       </form>
       <div className={classes.footer}>
+        {uploading && (
+          <p className={classes.uploading} aria-live="polite">
+            <FileArrowUp weight="bold" aria-hidden /> Sharing {uploading.name}… {Math.round(uploading.progress * 100)}%
+          </p>
+        )}
         {problem && (
           <p className={classes.problem} role="alert">
             {problem}
@@ -187,7 +274,17 @@ const Chat = ({
 };
 
 /** One message, under its sender's name and time unless it follows straight on from theirs. */
-const Message = ({ message, mine, previous }: { message: ChatMessage; mine: boolean; previous?: ChatMessage }) => {
+const Message = ({
+  message,
+  mine,
+  previous,
+  onDownload,
+}: {
+  message: ChatMessage;
+  mine: boolean;
+  previous?: ChatMessage;
+  onDownload: (fileId: string) => void;
+}) => {
   const continues = previous?.from === message.from && message.sentAt - previous.sentAt < GROUP_GAP_MS;
   return (
     <li
@@ -201,7 +298,20 @@ const Message = ({ message, mine, previous }: { message: ChatMessage; mine: bool
           <time dateTime={new Date(message.sentAt).toISOString()}>{chatTime(message.sentAt)}</time>
         </div>
       )}
-      <p className={classes.text}>{linkify(message.text)}</p>
+      {message.text && <p className={classes.text}>{linkify(message.text)}</p>}
+      {message.file && (
+        <button
+          type="button"
+          className={classes.file}
+          onClick={() => onDownload(message.file!.id)}
+          data-testid="chat-file"
+          title={`Download ${message.file.name}`}
+        >
+          <DownloadSimple weight="bold" aria-hidden />
+          <span className={classes.fileName}>{message.file.name}</span>
+          <span className={classes.fileSize}>{formatBytes(message.file.size)}</span>
+        </button>
+      )}
     </li>
   );
 };

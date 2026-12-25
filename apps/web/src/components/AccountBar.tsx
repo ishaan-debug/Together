@@ -20,6 +20,9 @@ export default function AccountBar() {
             <UserCircle weight="bold" aria-hidden />
             {auth.user.displayName}
           </span>
+          <Link href="/meetings" className={classes.action}>
+            My meetings
+          </Link>
           <button type="button" className={classes.action} onClick={() => void logOut()}>
             Sign out
           </button>

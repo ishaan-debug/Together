@@ -1,0 +1,326 @@
+@use "../abstracts/mixins";
+
+// My meetings and meeting history: a white card on the orange page, like the sign-in pages.
+
+.page {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  width: 100vw;
+  height: 100vh;
+  padding: 24px 16px;
+  background-color: orange;
+  overflow-y: auto;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 720px);
+  padding: 28px;
+  border-radius: 12px;
+  background-color: #fff;
+  box-shadow: 8px 8px rgba(0, 0, 0, 0.6);
+
+  h1 {
+    margin: 0.5em 0 0.5em;
+    font-size: 1.8em;
+    line-height: 1.2;
+  }
+
+  a {
+    color: #b36b00;
+  }
+}
+
+.heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.subheading {
+  margin: 1.4em 0 0.6em;
+  font-size: 1.15em;
+  line-height: 1.3;
+}
+
+.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  color: rgba(0, 0, 0, 0.7) !important;
+  font-size: 0.9em;
+  text-decoration: none;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+.muted {
+  color: rgba(0, 0, 0, 0.6);
+  font-size: 0.9em;
+}
+
+.note {
+  font-size: 0.85em;
+  color: #2a7a2a;
+  word-break: break-all;
+}
+
+// --- Buttons: the global button style is big and shadowed; these are quieter.
+
+@mixin plainButton {
+  @include mixins.center;
+  gap: 6px;
+  margin: 0;
+  border-radius: 8px;
+  box-shadow: none;
+  transform: none;
+  font: inherit;
+  text-decoration: none;
+  cursor: pointer;
+
+  span {
+    margin: 0;
+  }
+
+  &:active,
+  &:visited {
+    transform: none;
+    box-shadow: none;
+  }
+}
+
+.primary,
+.primaryLink {
+  @include plainButton;
+  align-self: flex-start;
+  padding: 8px 16px;
+  border: 1px solid black;
+  background-color: black;
+  color: white !important;
+  font-weight: 600;
+
+  &:hover {
+    background-color: #333;
+  }
+}
+
+.quiet,
+.quietLink {
+  @include plainButton;
+  align-self: flex-start;
+  padding: 6px 12px;
+  border: 1px solid rgba(0, 0, 0, 0.5);
+  background-color: #fff;
+  color: black !important;
+  font-size: 0.9em;
+
+  &:hover {
+    background-color: black;
+    color: white !important;
+  }
+}
+
+.icon {
+  @include plainButton;
+  padding: 7px;
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  background-color: #fff;
+  color: black !important;
+
+  &:hover {
+    background-color: black;
+    color: white !important;
+  }
+}
+
+.banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 1em;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background-color: #fff4dd;
+
+  span {
+    flex: 1;
+    font-size: 0.9em;
+  }
+}
+
+// --- Lists
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  list-style: none;
+}
+
+.meeting,
+.historyRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.15);
+  border-radius: 10px;
+}
+
+.historyRow {
+  color: black !important;
+  text-decoration: none;
+
+  &:hover {
+    border-color: black;
+  }
+}
+
+.meetingInfo {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+
+  strong {
+    // The global typography sets line-height 0 on strong; as a clipped block it would vanish.
+    line-height: 1.375em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: rgba(0, 0, 0, 0.6);
+  font-size: 0.9em;
+  white-space: nowrap;
+
+  svg:not(:first-child) {
+    margin-left: 8px;
+  }
+}
+
+.attendee {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  list-style: none;
+}
+
+.chatMeta {
+  font-size: 0.9em;
+}
+
+.chatText {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+// --- The schedule form
+
+.form {
+  display: flex;
+  flex-direction: column;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+
+  .field {
+    flex: 1 1 140px;
+  }
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+
+  label {
+    font-weight: 600;
+    font-size: 0.95em;
+  }
+
+  input,
+  select {
+    width: 100%;
+    padding: 9px 11px;
+    border: 1px solid rgba(0, 0, 0, 0.35);
+    border-radius: 8px;
+    background-color: #fff;
+    font: inherit;
+
+    &:focus-visible {
+      outline: 2px solid orange;
+      outline-offset: 1px;
+    }
+  }
+}
+
+.fieldError,
+.formError {
+  color: #c00;
+  font-size: 0.9em;
+}
+
+.fieldError {
+  margin: -8px 0 12px;
+}
+
+.formError {
+  min-height: 1.4em;
+}
+
+.formActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+
+  .primary,
+  .quiet {
+    align-self: auto;
+  }
+}
+
+@media (max-width: 600px) {
+  .card {
+    padding: 20px 16px;
+  }
+
+  .meeting {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .actions {
+    justify-content: flex-start;
+  }
+}

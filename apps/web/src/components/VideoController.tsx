@@ -5,6 +5,7 @@ import { motion } from "motion/react";
 import {
   ChatCircleText,
   GearSix,
+  NotePencil,
   Hand,
   Microphone,
   MicrophoneSlash,
@@ -18,6 +19,7 @@ import {
 
 import Chat from "./Chat";
 import DeviceSettings from "./DeviceSettings";
+import Notes from "./Notes";
 import Participants from "./Participants";
 import Reactions from "./Reactions";
 import { useSocketContext } from "@/contexts/SocketContext";
@@ -25,7 +27,7 @@ import useWindowDimensions from "@/hooks/useWindowDimensions";
 import chatClasses from "@/styles/components/chat.module.scss";
 import classes from "@/styles/components/videoController.module.scss";
 
-type Panel = "settings" | "people" | "chat" | "reactions";
+type Panel = "settings" | "people" | "chat" | "notes" | "reactions";
 
 /** How long your connection must stay poor before audio only is suggested. */
 const AUDIO_ONLY_HINT_MS = 10_000;
@@ -191,6 +193,16 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
           )}
         </button>
         <button
+          className={classes.people}
+          aria-label="Notes"
+          aria-expanded={panel === "notes"}
+          aria-controls="notes"
+          title="Shared notes for this meeting"
+          onClick={() => toggle("notes")}
+        >
+          <NotePencil weight="bold" />
+        </button>
+        <button
           className={handUp ? classes.handUp : undefined}
           aria-label={handUp ? "Reactions (your hand is raised)" : "Reactions"}
           aria-expanded={panel === "reactions"}
@@ -217,6 +229,7 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
       {panel === "people" && <Participants onClose={close} />}
       {panel === "reactions" && <Reactions onClose={close} />}
       {chatOpen && <Chat onClose={closeChat} draft={draft} setDraft={setDraft} />}
+      {panel === "notes" && <Notes onClose={close} />}
       {/* Always there, so screen readers read out each preview as it appears. Clicking one opens the chat
           (or, for someone asking to join, the list of people, to let them in). */}
       <div role="status">
@@ -245,7 +258,7 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
         ) : (
           preview && (
             <button className={chatClasses.preview} data-testid="chat-preview" onClick={() => open("chat")}>
-              <strong>{preview.name}:</strong> {preview.text}
+              <strong>{preview.name}:</strong> {preview.text || (preview.file && `shared ${preview.file.name}`)}
             </button>
           )
         )}

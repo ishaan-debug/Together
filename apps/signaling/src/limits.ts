@@ -46,6 +46,13 @@ export const EVENT_LIMITS: Record<keyof ClientToServerEvents, EventLimit | null>
   // Limited per person, in chat.ts (CHAT_BURST) and rooms.ts (REACTION_BURST).
   sendChat: null,
   react: null,
+  // Sharing a file is also a chat message, so the chat limit applies to shareFile too.
+  requestUpload: per(10, 60),
+  shareFile: per(10, 60),
+  // Each download asks for a link; someone catching up may fetch several at once.
+  fileLink: per(30, 60),
+  // The notes pad sends at most every half second or so while someone types.
+  editNotes: per(30, 10),
   // Lowering your hand is never refused.
   raiseHand: per(10, 10),
   // A host may act on everyone in a full meeting, or let in a long waiting list, in a short time.

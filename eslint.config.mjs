@@ -7,13 +7,21 @@ import globals from "globals";
 import tseslint from "typescript-eslint";
 
 export default defineConfig([
-  globalIgnores(["**/node_modules/", "**/dist/", "apps/web/.next/", "apps/web/out/", "apps/web/next-env.d.ts"]),
+  globalIgnores([
+    "**/node_modules/",
+    "**/dist/",
+    "apps/web/.next/",
+    "apps/web/out/",
+    "apps/web/next-env.d.ts",
+    // Copied from node_modules (apps/web/scripts/copy-mediapipe.mjs).
+    "apps/web/public/mediapipe/",
+  ]),
 
   js.configs.recommended,
   tseslint.configs.recommended,
 
   {
-    files: ["apps/signaling/**/*.ts", "*.mjs"],
+    files: ["apps/signaling/**/*.ts", "*.mjs", "apps/web/scripts/*.mjs"],
     languageOptions: { globals: globals.node },
   },
 

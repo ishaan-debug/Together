@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Manrope } from "next/font/google";
 import type { ReactNode } from "react";
 
+import MeetingReminders from "@/components/MeetingReminders";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { SocketContextProvider } from "@/contexts/SocketContext";
 
@@ -35,6 +36,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       <body>
         <AuthProvider>
           <SocketContextProvider>{children}</SocketContextProvider>
+          <MeetingReminders />
         </AuthProvider>
       </body>
     </html>

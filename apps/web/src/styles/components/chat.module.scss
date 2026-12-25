@@ -113,6 +113,78 @@ div.chat {
   }
 }
 
+// Same plain icon look as Send.
+.attach {
+  margin: 0;
+  padding: 10px;
+  font-size: 1.2em;
+  box-shadow: none;
+  transform: none;
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+}
+
+// A shared file: a chip that downloads it.
+.file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 4px 0 0;
+  padding: 8px 12px;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  border-radius: 10px;
+  background-color: #fff;
+  box-shadow: none;
+  transform: none;
+  font: inherit;
+  font-size: 0.95em;
+  text-align: left;
+  cursor: pointer;
+
+  span {
+    margin: 0;
+  }
+
+  &:hover {
+    border-color: black;
+  }
+
+  &:active {
+    background-color: #f1f1f1;
+    color: inherit;
+    transform: none;
+  }
+}
+
+.fileName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.fileSize {
+  flex-shrink: 0;
+  color: rgba(0, 0, 0, 0.6);
+  font-size: 0.85em;
+}
+
+.mine .file {
+  margin-left: auto;
+}
+
+.uploading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: rgba(0, 0, 0, 0.7);
+}
+
 .footer {
   display: flex;
   justify-content: space-between;

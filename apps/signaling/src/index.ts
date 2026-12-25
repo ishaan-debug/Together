@@ -12,6 +12,8 @@ import { config } from "./config.js";
 import { checkDatabase, databaseIsUp, DatabaseNotReadyError, describeUrl, pool } from "./db/index.js";
 import { apiErrorHandler } from "./http.js";
 import { describeMediaServer, startMediaServer } from "./media/sfu.js";
+import { closeLeftoverSessions, deleteOldHistory, deleteUnsharedFiles } from "./meetings/history.js";
+import { startStorage, storageIsUp } from "./storage.js";
 import { meetingsRouter } from "./meetings/routes.js";
 import { clusterIsUp, describeUrl as describeRedis, startCluster, stopCluster } from "./cluster.js";
 import { allowConnection } from "./limits.js";
@@ -59,6 +61,17 @@ try {
   process.exit(1);
 }
 
+// Storage for shared files. Optional: without it, file sharing is off and meetings work as before.
+await startStorage();
+
+// Meetings this server had open when it last stopped have ended (before any room can open here).
+try {
+  const ended = await closeLeftoverSessions();
+  if (ended > 0) console.log(`Meeting history: ended ${ended} meeting(s) left open by the last run`);
+} catch (error) {
+  console.error("Meeting history: ending meetings left open failed:", (error as Error).message);
+}
+
 const app = express();
 app.disable("x-powered-by");
 if (config.trustProxy > 0) app.set("trust proxy", config.trustProxy);
@@ -82,6 +95,8 @@ app.get("/health", async (_req, res) => {
     status: database === "ok" && redis === "ok" ? "ok" : "degraded",
     database,
     redis,
+    // File sharing only; "off" when not configured or unreachable at startup.
+    storage: storageIsUp() ? "ok" : "off",
     server: config.cluster.serverId,
     uptime: process.uptime(),
   });
@@ -91,9 +106,13 @@ app.use("/auth", authRouter());
 app.use("/meetings", meetingsRouter());
 app.use(apiErrorHandler);
 
-// Remove sign-ins that can no longer be used, at startup and then every hour.
-const cleanUp = () =>
+// Remove sign-ins that can no longer be used, and history older than HISTORY_RETENTION_DAYS, at
+// startup and then every hour.
+const cleanUp = () => {
   deleteExpiredSessions().catch((error: unknown) => console.error("Removing expired sign-ins failed:", error));
+  deleteOldHistory().catch((error: unknown) => console.error("Removing old meeting history failed:", error));
+  deleteUnsharedFiles().catch((error: unknown) => console.error("Removing unshared uploads failed:", error));
+};
 void cleanUp();
 setInterval(cleanUp, 60 * 60 * 1000).unref();
 

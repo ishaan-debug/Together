@@ -16,7 +16,9 @@ const LABELS: Record<DeviceKind, { title: string; fallback: string }> = {
 
 /** Choose the camera, microphone and (where the browser allows it) speaker used in the call. */
 const DeviceSettings = ({ onClose }: { onClose: () => void }) => {
-  const { media, stream, audioOnly, setAudioOnly } = useSocketContext();
+  const { media, audioOnly, setAudioOnly, blur, setBlur, blurStatus, canBlur } = useSocketContext();
+  // The devices themselves, not the blurred copy the call sends.
+  const stream = media.stream;
   const { devices, selected, selectDevice, canChooseSpeaker } = media;
   const id = useId();
 
@@ -64,6 +66,21 @@ const DeviceSettings = ({ onClose }: { onClose: () => void }) => {
       {field("videoinput")}
       {field("audioinput")}
       {canChooseSpeaker && field("audiooutput")}
+      {canBlur && (
+        <label className={classes.toggle}>
+          <input type="checkbox" checked={blur} onChange={(e) => setBlur(e.target.checked)} data-testid="blur" />
+          <span>
+            Blur my background
+            <small>
+              {blurStatus === "starting"
+                ? "Starting…"
+                : blurStatus === "failed"
+                  ? "Background blur couldn't start on this device. Your camera is shown as it is."
+                  : "Done on this device: your unblurred video never leaves it."}
+            </small>
+          </span>
+        </label>
+      )}
       <label className={classes.toggle}>
         <input
           type="checkbox"

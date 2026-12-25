@@ -1,0 +1,46 @@
+// The notes panel: the same place and size as the chat, the text box filling it. ("div." so these win
+// over the shared .panel rules, whichever stylesheet loads first.)
+div.notes {
+  display: flex;
+  flex-direction: column;
+  height: min(560px, calc(100vh - 160px));
+  overflow: hidden;
+}
+
+.note {
+  margin: 0 0 8px;
+  font-size: 0.8em;
+  color: rgba(0, 0, 0, 0.6);
+}
+
+.input {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid rgba(0, 0, 0, 0.4);
+  border-radius: 8px;
+  font: inherit;
+  line-height: 1.45;
+  resize: none;
+
+  &:focus-visible {
+    outline: 2px solid orange;
+    outline-offset: 1px;
+  }
+}
+
+.status {
+  margin: 6px 0 0;
+  font-size: 0.8em;
+  color: rgba(0, 0, 0, 0.6);
+}
+
+.visuallyHidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

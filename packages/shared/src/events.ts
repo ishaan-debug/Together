@@ -155,10 +155,55 @@ export type ChatMessage = {
   id: string;
   from: ParticipantId;
   name: string;
+  /** May be empty when the message carries a file. */
   text: string;
   /** When the server received it, in milliseconds since 1970 (the server's clock). */
   sentAt: number;
+  /** A file shared with the message (roadmap 3.7); download it with fileLink. */
+  file: SharedFile | null;
 };
+
+// --- Files and notes (roadmap 3.7) -------------------------------------------------------------------
+
+/** A file shared in a meeting's chat. It is kept in S3-compatible storage, never on the server. */
+export type SharedFile = {
+  id: string;
+  /** As uploaded, cleaned by cleanFileName. */
+  name: string;
+  /** Bytes. */
+  size: number;
+};
+
+/**
+ * Why a file could not be shared or fetched. "unavailable": file sharing is off on this server, or the
+ * storage or database could not be reached. "too-large": over JoinSuccess.files.maxBytes. "too-many":
+ * the meeting holds as many files as it may. "not-uploaded": shareFile came before the upload finished,
+ * or the upload failed. "not-found": no such file in your meeting.
+ */
+export type FileError =
+  "not-in-room" | "invalid" | "too-large" | "too-many" | "too-fast" | "unavailable" | "not-uploaded" | "not-found";
+
+/**
+ * Post the file to `url` as multipart/form-data: every one of `fields`, then the file as `file` (last).
+ * The storage only accepts this file name, its content type and at most the size asked for.
+ */
+export type UploadForm = { url: string; fields: Record<string, string> };
+
+export type UploadReply = { ok: true; fileId: string; form: UploadForm } | { ok: false; error: FileError };
+export type FileLinkReply = { ok: true; url: string } | { ok: false; error: FileError };
+export type ShareFileReply = { ok: true; message: ChatMessage } | { ok: false; error: FileError | ChatError };
+
+/** The meeting's shared notes: plain text, and a version that goes up with every change. */
+export type Notes = { text: string; version: number };
+
+/**
+ * editNotes' answer. "conflict": someone changed the notes since `base`; `notes` is the latest, to
+ * rebase your edit on (rebaseEdit) and send again. "too-long": over NOTES_MAX_LENGTH.
+ */
+export type NotesReply =
+  | { ok: true; version: number }
+  | { ok: false; error: "conflict"; notes: Notes }
+  | { ok: false; error: "not-in-room" | "too-long" | "too-fast" | "invalid" };
 
 /**
  * Why a message was not sent. "not-in-room": join first. "invalid": empty or too long once cleaned
@@ -244,6 +289,10 @@ export type JoinSuccess = {
   /** Who is waiting to join, for the host and moderators; empty for everyone else. */
   waiting: WaitingPerson[];
   resume: string;
+  /** The meeting's shared notes so far. */
+  notes: Notes;
+  /** Whether files can be shared here, and how large (null: file sharing is off). */
+  files: { maxBytes: number } | null;
 };
 
 /**
@@ -285,6 +334,8 @@ export interface ServerToClientEvents {
   activeSpeaker: (payload: { id: ParticipantId }) => void;
   /** A chat message in your room, yours included (the same message your sendChat reply carries). */
   chatMessage: (message: ChatMessage) => void;
+  /** Someone changed the meeting's notes (never sent for your own change: the editNotes reply covers it). */
+  notesUpdated: (payload: Notes & { by: string }) => void;
   /** Someone in your room reacted, you included. Raised hands come as participantUpdated instead. */
   reaction: (reaction: ReactionEvent) => void;
   /**
@@ -334,6 +385,17 @@ export interface ClientToServerEvents {
   updateMedia: (media: MediaState) => void;
   /** Send a chat message to everyone in your room. The reply carries the message as the others get it. */
   sendChat: (payload: { text: string }, ack: (reply: ChatReply) => void) => void;
+  /**
+   * Ask to share a file: the reply is a form to upload it with (see UploadForm). Then send shareFile.
+   * `type` is the browser's MIME type for it (File.type; may be empty).
+   */
+  requestUpload: (payload: { name: string; size: number; type: string }, ack: (reply: UploadReply) => void) => void;
+  /** The upload is done: the file goes to the room as a chat message, with `text` if any. */
+  shareFile: (payload: { fileId: string; text?: string }, ack: (reply: ShareFileReply) => void) => void;
+  /** A link that downloads a file shared in your meeting, working for a few minutes. */
+  fileLink: (payload: { fileId: string }, ack: (reply: FileLinkReply) => void) => void;
+  /** Replace the meeting's notes with `text`, if they are still at version `base`. */
+  editNotes: (payload: { text: string; base: number }, ack: (reply: NotesReply) => void) => void;
   /** React with one of REACTIONS; everyone in the room, you included, gets it as `reaction`. */
   react: (payload: { emoji: Reaction }, ack: (reply: ReactionReply) => void) => void;
   /**

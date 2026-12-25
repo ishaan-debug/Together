@@ -1,4 +1,4 @@
-# Backing services for local development: PostgreSQL, Redis and a TURN server.
+# Backing services for local development: PostgreSQL, Redis, a TURN server and S3-compatible storage.
 #   npm run services:up      # start and wait until healthy
 #   npm run services:down    # stop (data volumes are kept; add -v to wipe them)
 # Defaults are for this machine only. Override them in a root .env file (see .env.example).
@@ -70,6 +70,24 @@ services:
       timeout: 5s
       retries: 20
 
+  # S3-compatible storage for files shared in meetings (roadmap 3.7). SeaweedFS rather than MinIO,
+  # whose images are no longer published. The signaling server creates the bucket on its first start.
+  # The keys are in services/seaweedfs-s3.json, for this machine only.
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json"]
+    ports:
+      - "${S3_PORT:-8333}:8333"
+    volumes:
+      - storage-data:/data
+      - ./services/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8333"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
 volumes:
   postgres-data:
   redis-data:
+  storage-data:

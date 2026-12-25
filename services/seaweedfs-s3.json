@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "together-dev",
+      "credentials": [{ "accessKey": "together", "secretKey": "together-dev-storage" }],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

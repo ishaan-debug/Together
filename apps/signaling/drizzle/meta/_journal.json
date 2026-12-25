@@ -15,6 +15,20 @@
       "when": 1796294284347,
       "tag": "0001_refresh_tokens",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797359398060,
+      "tag": "0002_meeting_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798208131670,
+      "tag": "0003_files_and_notes",
+      "breakpoints": true
     }
   ]
 }

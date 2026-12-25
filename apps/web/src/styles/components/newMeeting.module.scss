@@ -9,6 +9,12 @@
   flex-direction: column;
 }
 
+.later {
+  margin-top: 1.25em;
+  color: black;
+  font-weight: 600;
+}
+
 // Keeps its height when empty so the layout does not jump when a message appears.
 .error {
   min-height: 1.5em;

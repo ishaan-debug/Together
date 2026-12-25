@@ -15,6 +15,7 @@ import type {
   ChatError,
   ChatMessage,
   ClientToServerEvents,
+  FileError,
   JoinError,
   JoinSuccess,
   LeaveReason,
@@ -35,7 +36,10 @@ import type {
 } from "@together/shared";
 
 import { useAuth } from "@/contexts/AuthContext";
+import { useBackgroundBlur, type BlurStatus } from "@/hooks/useBackgroundBlur";
 import { useLocalMedia, type LocalMedia } from "@/hooks/useLocalMedia";
+import { useMeetingNotes, type MeetingNotes } from "@/hooks/useMeetingNotes";
+import { postUploadForm } from "@/lib/upload";
 import { fetchJoinTicket } from "@/lib/api";
 import { SERVER_URL } from "@/lib/config";
 import {
@@ -148,6 +152,9 @@ export type SendReactionError = ReactionError | "offline";
 /** Why a chat message was not sent: the server's ChatError, or "offline" (no answer from the server). */
 export type SendChatError = ChatError | "offline";
 
+/** Why a file was not shared: the server's answer, "upload-failed" (the storage refused it), or "offline". */
+export type ShareFileError = FileError | ChatError | "offline" | "upload-failed";
+
 /**
  * Adds messages to the ones we have, by ID: the same message can arrive twice (as chatMessage and as
  * the reply to sendChat, or again in the history sent on a rejoin). Kept in the order they were sent.
@@ -162,8 +169,17 @@ function mergeChat(current: ChatMessage[], incoming: ChatMessage[]): ChatMessage
 type SocketContextValue = {
   /** This device's camera and microphone, with its status and any error to show. */
   media: LocalMedia;
-  /** Shorthand for media.stream; null until the camera is ready. */
+  /**
+   * Your camera and microphone as the call uses them (media.stream, with the camera blurred while blur
+   * is on); null until the camera is ready.
+   */
   stream: MediaStream | null;
+  /** Whether you asked for background blur, and how it is going. */
+  blur: boolean;
+  blurStatus: BlurStatus;
+  setBlur: (on: boolean) => void;
+  /** Whether this browser can blur the background at all. */
+  canBlur: boolean;
   room: RoomState;
   /** False while the connection to the signaling server is down. A call in progress keeps going. */
   serverOnline: boolean;
@@ -206,6 +222,14 @@ type SocketContextValue = {
   chat: ChatMessage[];
   /** Sends a chat message to everyone in the room. Resolves to null once the server has it, or why not. */
   sendChat: (text: string) => Promise<SendChatError | null>;
+  /** Whether files can be shared in this meeting, and how large (null: not on this server). */
+  files: { maxBytes: number } | null;
+  /** Uploads a file and posts it to the chat with `text`. `onProgress` gets 0–1 while it uploads. */
+  shareFile: (file: File, text: string, onProgress?: (fraction: number) => void) => Promise<ShareFileError | null>;
+  /** Downloads a file shared in the meeting. */
+  downloadFile: (fileId: string) => Promise<FileError | "offline" | null>;
+  /** The meeting's shared notes. */
+  notes: MeetingNotes;
   /** Reactions on screen now, yours included; each goes after REACTION_SHOW_MS. */
   reactions: ReactionEvent[];
   /** Sends a reaction to everyone in the room. Resolves to null once the server has it, or why not. */
@@ -258,7 +282,7 @@ export function useSocketContext() {
 
 export function SocketContextProvider({ children }: { children: ReactNode }) {
   const media = useLocalMedia();
-  const stream = media.stream;
+  const { stream, blur, setBlur, blurStatus, canBlur } = useBackgroundBlur(media.stream, media.videoEnabled);
   const [room, setRoom] = useState<RoomState>({ status: "idle" });
   const [serverOnline, setServerOnline] = useState(true);
   /** Changes when the page moves to another server's connection, so the listeners move with it. */
@@ -280,6 +304,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const [speaker, setSpeaker] = useState<ParticipantId | null>(null);
   const [endedRoom, setEndedRoom] = useState<RoomId | null>(null);
   const [chat, setChat] = useState<ChatMessage[]>([]);
+  const [files, setFiles] = useState<{ maxBytes: number } | null>(null);
   const [reactions, setReactions] = useState<ReactionEvent[]>([]);
   const [lastHand, setLastHand] = useState<HandRaised | null>(null);
   const [locked, setLocked] = useState(false);
@@ -312,6 +337,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const mediaStateRef = useRef<MediaState>({ audio: media.audioEnabled, video: media.videoEnabled });
   /** The room we are in, set once the server confirms the join. */
   const roomRef = useRef<RoomId | null>(null);
+  const notesSync = useMeetingNotes(getSocket, socketVersion, roomRef);
+  const { joined: notesJoined, cleared: notesCleared } = notesSync;
   /** The room we are waiting to be let into, while we are in its waiting room. */
   const waitingRef = useRef<RoomId | null>(null);
   /** Our private token for that room, to keep our place if the connection to the server drops. */
@@ -397,6 +424,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const applyJoin = useCallback(
     (id: RoomId, result: JoinSuccess) => {
       waitingRef.current = null;
+      const sameRoom = roomRef.current === id;
       roomRef.current = id;
       resumeRef.current = { roomId: id, token: result.resume };
       setRoom({ status: "joined", id });
@@ -406,6 +434,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       // On a rejoin this adds what was said while we were away. After a server restart the room's
       // history is gone there, but the messages we already have stay on this page.
       setChat((current) => mergeChat(current, result.chat));
+      setFiles(result.files);
+      notesJoined(result.notes, sameRoom);
       setLocked(result.locked);
       setWaitingRoomOn(result.waitingRoom);
       setWaiting(result.waiting);
@@ -425,7 +455,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       const mediaStream = streamRef.current;
       if (mediaStream) startSession(result, mediaStream);
     },
-    [startSession],
+    [startSession, notesJoined],
   );
 
   /** Gets a join token for the room, then joins with it. Every join, and every rejoin, uses a fresh token. */
@@ -545,6 +575,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       setSelf(null);
       setPeers([]);
       setChat([]);
+      setFiles(null);
+      notesCleared();
       setReactions([]);
       setWaiting([]);
       setRoom({ status: "error", id, error: "removed", by });
@@ -602,6 +634,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         waitingRef.current = null;
         closeSession();
         setChat([]);
+        setFiles(null);
+        notesCleared();
         setWaiting([]);
         setRoom({ status: "error", id, error, limit });
       });
@@ -627,6 +661,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         waitingRef.current = null;
         closeSession();
         setChat([]);
+        setFiles(null);
+        notesCleared();
         setWaiting([]);
         setRoom({ status: "error", id, error, limit });
       });
@@ -689,7 +725,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       s.off("disconnect", onDisconnect);
       window.removeEventListener("pagehide", onPageHide);
     };
-  }, [applyJoin, closeSession, endCapture, sendJoin, socketVersion]);
+  }, [applyJoin, closeSession, endCapture, sendJoin, socketVersion, notesCleared]);
 
   const joinRoom = useCallback(
     (id: RoomId) => {
@@ -713,6 +749,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     setSpeaker(null);
     setLastLeft(null);
     setChat([]);
+    setFiles(null);
+    notesCleared();
     setReactions([]);
     setLastHand(null);
     setLocked(false);
@@ -720,7 +758,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     setWaiting([]);
     setLastModeration(null);
     setRoom({ status: "idle" });
-  }, [closeSession]);
+  }, [closeSession, notesCleared]);
 
   /** Sends a moderation request; on success, takes our own state from the reply (handing over host changes it). */
   const moderate = useCallback(
@@ -873,6 +911,49 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const shareFile = useCallback(
+    async (file: File, text: string, onProgress?: (fraction: number) => void): Promise<ShareFileError | null> => {
+      const s = getSocket();
+      const roomId = roomRef.current;
+      if (!roomId || !s.connected) return "offline";
+      const asked = await s
+        .timeout(CHAT_TIMEOUT_MS)
+        .emitWithAck("requestUpload", { name: file.name, size: file.size, type: file.type })
+        .catch(() => null);
+      if (!asked) return "offline";
+      if (!asked.ok) return asked.error;
+      if (!(await postUploadForm(asked.form, file, onProgress))) return "upload-failed";
+      const shared = await s
+        .timeout(CHAT_TIMEOUT_MS)
+        .emitWithAck("shareFile", { fileId: asked.fileId, text })
+        .catch(() => null);
+      if (!shared) return "offline";
+      if (!shared.ok) return shared.error;
+      if (roomRef.current === roomId) setChat((current) => mergeChat(current, [shared.message]));
+      return null;
+    },
+    [],
+  );
+
+  const downloadFile = useCallback(async (fileId: string) => {
+    const s = getSocket();
+    if (!roomRef.current || !s.connected) return "offline" as const;
+    const reply = await s
+      .timeout(CHAT_TIMEOUT_MS)
+      .emitWithAck("fileLink", { fileId })
+      .catch(() => null);
+    if (!reply) return "offline" as const;
+    if (!reply.ok) return reply.error;
+    // The link answers "download this" (Content-Disposition: attachment), so the page stays put.
+    const link = document.createElement("a");
+    link.href = reply.url;
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    return null;
+  }, []);
+
   const hangUp = () => {
     setEndedRoom(roomRef.current);
     leaveRoom();
@@ -887,6 +968,10 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       value={{
         media,
         stream,
+        blur,
+        blurStatus,
+        setBlur,
+        canBlur,
         room,
         serverOnline,
         self,
@@ -909,6 +994,15 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         endedRoom,
         chat,
         sendChat,
+        files,
+        shareFile,
+        downloadFile,
+        notes: {
+          notes: notesSync.notes,
+          setNotes: notesSync.setNotes,
+          status: notesSync.status,
+          lastEditor: notesSync.lastEditor,
+        },
         reactions,
         react,
         raiseHand,

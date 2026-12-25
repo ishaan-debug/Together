@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { VideoCamera } from "@phosphor-icons/react";
 
@@ -36,6 +37,9 @@ const NewMeeting = () => {
         <span>{busy ? "Starting…" : "New meeting"}</span>
         <VideoCamera weight="bold" />
       </button>
+      <Link href="/meetings" className={classes.later}>
+        Schedule for later
+      </Link>
       <p className={classes.error} role="alert">
         {error}
       </p>

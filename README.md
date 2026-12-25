@@ -41,20 +41,21 @@ The web app connects to `NEXT_PUBLIC_SIGNALING_URL` (default `http://localhost:5
 
 ## Backing services
 
-PostgreSQL, Redis and a TURN server (coturn) run in Docker for local development. The signaling server needs
-PostgreSQL to start; calls use coturn when two browsers cannot connect directly; Redis is connected in a later
-roadmap step.
+PostgreSQL, Redis, a TURN server (coturn) and S3-compatible storage (SeaweedFS) run in Docker for local
+development. The signaling server needs PostgreSQL and Redis to start; calls use coturn when two browsers
+cannot connect directly; shared files go to the storage (without it, file sharing is off).
 
 ```sh
-npm run services:up      # start all three and wait until healthy
+npm run services:up      # start them all and wait until healthy
 npm run services:down    # stop them (data is kept in Docker volumes)
 ```
 
 | Service | Address | Notes |
 |---|---|---|
 | PostgreSQL 17 | `localhost:5433` | user `together`, password `together-dev`, database `together`. Port 5433 avoids a local install on 5432. |
-| Redis 8 | `localhost:6379` | |
+| Redis 8 | `localhost:6379` | Which signaling server holds each meeting (see "Several signaling servers"). |
 | coturn (TURN) | `turn:localhost:3478` | Time-limited credentials derived from `TURN_SECRET`. Relay ports 49160–49200/udp. |
+| SeaweedFS (S3) | `http://localhost:8333` | Shared files. Keys `together` / `together-dev-storage` (`services/seaweedfs-s3.json`); the signaling server creates bucket `together-dev`. MinIO would do too, but its images are no longer published. |
 
 The defaults are for local development only; override them in a root `.env` (see `.env.example`).
 To test calls from a phone on the same Wi-Fi, set `TURN_EXTERNAL_IP` to this machine's LAN address.
@@ -122,6 +123,93 @@ start page ("There's no meeting with that code") or on the meeting page ("This m
   limited per network address (`MAX_CONNECTIONS_PER_MINUTE`, default 60).
 - The API is in `apps/signaling/src/meetings/routes.ts`; the types are in `packages/shared/src/meetings.ts`.
 
+### Scheduled meetings and history
+
+Signed in, **My meetings** (in the account bar, or **Schedule for later** on the start page) schedules
+meetings and lists the ones coming up.
+
+- **Scheduling:** a title, a date and time, a length (5 minutes to 24 hours) and a time zone, which
+  starts as the browser's. A meeting can repeat every day, every weekday, every week or every month,
+  until a chosen day or with no end. Every occurrence uses the same code and link.
+  - Repeats keep their local time in the meeting's time zone, so a weekly 10:00 meeting stays at 10:00
+    across daylight-saving changes. A monthly meeting on the 31st skips months without one.
+  - The rules are shared by the server and the page (`checkSchedule`, `occurrences`, `nextOccurrence` in
+    `@together/shared`).
+  - Only the creator can change or delete a meeting. Deleting it also deletes its history. A scheduled
+    meeting can be joined at any time, like any other; the schedule is for calendars and reminders.
+  - Guests can still start a meeting right away, but scheduling needs an account.
+- **History:** each time a meeting's room is open (first person in to last person out) is saved as a
+  session, with who attended and the chat.
+  - Everyone who gets in is recorded, guests included, also if their call then fails. People still in
+    the waiting room are not.
+  - Recording never holds up the meeting: if the database is slow or down, the meeting carries on and the
+    history is incomplete (logged). A server that stopped with meetings open ends them when it restarts.
+  - **Who can read it:** signed-in attendees, and the meeting's creator even if they weren't there.
+    Guests have no history they can see. Anyone else gets "not found".
+  - **How long it is kept:** `HISTORY_RETENTION_DAYS` (default 90) after the session ends; the hourly
+    clean-up deletes older sessions with their attendees and chat.
+  - Pages: `/history` and `/history/<id>`.
+- **API:** `POST /meetings` takes an optional `{ title, schedule }`; `PATCH` and `DELETE /meetings/<code>`
+  (creator only, `not-your-meeting` otherwise); `GET /meetings/mine`; `GET /meetings/history` (newest
+  first, 30 at a time, `?before=` for older); `GET /meetings/history/<id>`. The server side is
+  `apps/signaling/src/meetings/routes.ts` and `history.ts`; the tables are `meeting_sessions`,
+  `meeting_attendees` and `chat_messages` (migration `0002_meeting_history`).
+
+### Calendar and reminders
+
+- **Add to calendar:** each meeting in My meetings has **Add to Google Calendar**, which opens Google's
+  new-event page filled in, and a **.ics** download that every calendar app opens (Apple Calendar,
+  Outlook, Thunderbird). Both carry the repeat rule and the meeting's time zone, and the link; the .ics
+  adds a reminder 10 minutes before. Downloading it again updates the same event. The code is
+  `apps/web/src/lib/calendar.ts`.
+  - The .ics names the time zone (`TZID=Europe/London`) without a `VTIMEZONE` block. Google, Apple and
+    recent Outlook understand that; an old calendar app may show the time in UTC.
+- **Reminders:** while the app is open in any tab, 5 minutes before one of your meetings starts a notice
+  appears at the bottom of the page with **Join**, and, if you allowed it (**Turn on** in My meetings), a
+  browser notification. Clicking it opens the meeting. Nothing shows if you are already in it, and each
+  reminder shows once across tabs. The list is fetched again every 10 minutes and after every change.
+  - Email reminders wait until the server has an email service.
+  - Only meetings you scheduled are reminded; invitations to other people's meetings would need
+    invitees, which don't exist yet.
+
+### Files and notes
+
+- **Sharing a file:** the paperclip in the chat sends a file to everyone in the meeting, with whatever is in
+  the message box. Any type, up to `FILE_MAX_MB` (default 25 MB), at most `FILES_PER_MEETING` (100) per
+  meeting. Clicking it downloads it; it is never opened in the page.
+- **How:** files go straight from the browser to S3-compatible storage, never through the signaling server.
+  1. `requestUpload` records the file and returns a signed form (a presigned POST) that can write that one
+     object, with that content type, up to the size asked, for 5 minutes.
+  2. The browser posts the file there.
+  3. `shareFile` checks the stored file is there and no larger than asked, then posts it to the chat.
+  4. `fileLink` returns a signed download link, valid 5 minutes, that always downloads (`attachment`,
+     sent as `application/octet-stream`).
+- **Who can get it:** everyone in the meeting while it is open; afterwards the same people as its history
+  (signed-in attendees and the creator), from the history page. Files are kept and deleted with the
+  history (`HISTORY_RETENTION_DAYS`), and with the meeting if it is deleted. The stored file is deleted
+  first, so none is left behind without a record. Uploads never shared are deleted after an hour.
+- **Notes:** the **Notes** button opens one shared plain-text pad for the meeting, up to 20,000 characters.
+  Everyone in it can edit, guests included, and sees changes as they're made, with who made the last one.
+  - Each change carries the version it was made on. If two people type at once the server refuses the
+    stale one, and that page merges its typing into the latest notes (`rebaseEdit` in `@together/shared`)
+    and sends again, so nobody's typing is lost. Edits in different places both stay; edits to the same
+    words keep both, the later typing after the earlier.
+  - Saved with the meeting's history a few seconds after each change and when the meeting ends; shown on
+    the history page.
+- **Storage settings** (`apps/signaling/.env.example`): `S3_BUCKET`, `S3_ACCESS_KEY_ID`,
+  `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_ENDPOINT` (leave out for AWS S3), `S3_PUBLIC_ENDPOINT` (if
+  browsers reach the storage at another address), `S3_FORCE_PATH_STYLE`. In production, without
+  `S3_BUCKET`, file sharing is off; if the storage can't be reached at startup it is off too, and meetings
+  work as before (`/health` says `"storage": "off"`).
+- **CORS:** browsers upload to the bucket directly, so it must allow the web app's address. In development
+  the signaling server sets this rule itself. In production, set it on the bucket, e.g. for AWS S3:
+
+  ```json
+  [{ "AllowedOrigins": ["https://meet.example.com"], "AllowedMethods": ["POST", "GET"], "AllowedHeaders": ["*"], "MaxAgeSeconds": 3600 }]
+  ```
+- The code is `apps/signaling/src/storage.ts`, `files.ts` and `notes.ts`; on the page,
+  `components/Chat.tsx`, `components/Notes.tsx` and `hooks/useMeetingNotes.ts`.
+
 ### Who is in the meeting
 
 The server keeps each room's participants: their name, whether they joined as a guest, whether their
@@ -143,11 +231,11 @@ a tile with the invite link takes the others' place.
 - **Layout:** tiles keep a 16:9 shape. The page tries every number of columns and keeps the one with the
   largest tiles, so 4 people make a 2 × 2 grid on a laptop and a column on a phone.
 - **Room limit:** meetings hold up to 10 people (`MAX_ROOM_SIZE`). After that, newcomers are told the
-  meeting is full and how many it holds. The limit is there because each browser receives everyone's
-  video at full quality until simulcast (roadmap 3.3).
+  meeting is full and how many it holds. The limit is there because each browser receives and decodes
+  everyone's camera (in the size its tiles need, since 3.3).
 - **Server limit:** one server holds up to 50 people in meetings at once (`MAX_SERVER_USERS`), across
   all meetings. After that, newcomers are told the service is busy. Set it from the server's bandwidth:
-  a full room of *n* costs about *n* × (*n* − 1) × 1.5 Mbit/s going out (see `apps/signaling/.env.example`).
+  a room of *n* costs at most about *n* × (*n* − 1) × 1 Mbit/s going out (see `apps/signaling/.env.example`).
 - **When someone leaves,** the others see "Alice left" (or "lost their connection") for a few seconds,
   and the grid closes up.
 
@@ -163,9 +251,10 @@ no private messages yet.
   - The message box and the server apply the same rule (`cleanChatText` in `@together/shared`).
 - **Who sent it:** the server sets each message's ID, time, sender and name, so nobody can post as
   someone else.
-- **History:** the meeting keeps its last 200 messages while it is open. People who join late, or
-  reload the page, see the conversation. When the last person leaves, the chat is gone: nothing is
-  saved to the database. Saving chat comes with meeting history (roadmap 3.5).
+- **History:** the meeting keeps its last 200 messages in memory while it is open, so people who join
+  late, or reload the page, see the conversation. Every message is also saved with the meeting's history
+  in the database, kept for 90 days and readable by signed-in attendees and the creator (see
+  [Scheduled meetings and history](#scheduled-meetings-and-history)).
 - **While the panel is closed:**
   - The Chat button counts unread messages.
   - New messages show briefly above the control bar.
@@ -175,6 +264,60 @@ no private messages yet.
 - **API:** `sendChat({ text })`, which replies with the message or why it was refused. Everyone in the
   room gets `chatMessage`, and the `joinRoom` reply carries `chat`, the recent messages. The server
   side is `apps/signaling/src/chat.ts`, and the panel is `apps/web/src/components/Chat.tsx`.
+
+### Video quality and weak connections
+
+- **Simulcast:** each camera is sent in three sizes at once (180p, 360p and 720p, at most 0.1, 0.3 and
+  0.9 Mbit/s; the camera is asked for 720p). Each person receives every camera in the size their tiles
+  need: small tiles in a full grid or the presentation strip get a small size, a large tile the largest
+  (`setConsumerLayer`, from the tile height and the screen's pixel density). Shared screens are sent in
+  one size.
+- **Weak connections:** when someone's connection can't carry the size they asked for, the media server
+  sends them a smaller one, and none when even the smallest won't fit. Their page shows that tile as
+  "Video paused: weak connection" (`consumerLayers`); sound keeps flowing, and the video comes back by
+  itself.
+- **Audio only:** a switch in Settings stops receiving anyone's camera (screens and sound still come).
+  When your connection stays poor for 10 seconds, the page suggests it above the control bar.
+- **Network indicator:** the media server scores each person's connection from mediasoup's own scores
+  (0–10, from packet loss and retransmissions): the worse of their upload (their weakest producer) and
+  their download (the average of what they receive). 7 and up is good, 4–6 weak, below 4 poor
+  (`Participant.network`, `src/media/quality.ts`). It is checked every 2 seconds and a change must hold
+  for two checks. A weak or poor connection shows as a signal icon on the tile and in People, yours
+  included; a good one shows nothing.
+
+### Background blur
+
+**Blur my background** in Settings blurs everything behind you, on your own preview and for everyone else.
+
+- It runs in the browser with MediaPipe's selfie segmentation (`@mediapipe/selfie_segmentation`,
+  Apache-2.0): each camera frame is split into you and the background, the background is blurred on a
+  canvas, and the canvas is sent instead of the camera (30 frames per second, paced by a worker so it keeps
+  going in a background tab). Nothing leaves the browser for it.
+- The model files are served by the app itself from `/mediapipe`, not from a CDN: `npm run dev` and
+  `npm run build` copy them out of `node_modules` first (`apps/web/scripts/copy-mediapipe.mjs`; the copy
+  is not committed).
+- The choice is remembered on this device. Settings shows "Starting…" while the model loads, and says so
+  if blur can't run (no WebGL or canvas capture), in which case the plain camera is sent.
+- It costs CPU: on a slow computer, video may drop frames with blur on.
+- The code is `apps/web/src/lib/backgroundBlur.ts` and `apps/web/src/hooks/useBackgroundBlur.ts`.
+
+### Screen sharing
+
+- **Presenting:** the **Present** button in the control bar opens the browser's picker (a screen, a
+  window or a tab). Chrome and Edge also offer to share a tab's sound, which everyone hears with the
+  share. Phones and tablets can't share a screen, so the button only appears where the browser can.
+- **One at a time:** starting a share while someone else presents takes over; they are told "Bob is
+  presenting now, so yours stopped".
+- **Layout:** while someone presents, their screen fills the main area (letterboxed, never cropped) and
+  everyone's tiles move to a strip beside it, or below it on a tall screen. The presenter sees "You're
+  presenting to everyone" with a Stop button instead of their own screen.
+- **Stopping:** the Present button again, the browser's own "Stop sharing", or a host or moderator from
+  People ("Stop presenting"; moderators can stop participants only, as with mute). Stopping is never
+  refused by the rate limits. A share ends with the call: it doesn't carry over to another server.
+- **Server:** each piece of media is a producer with a source (`mic`, `camera`, `screen`,
+  `screen-audio`); `Participant.presenting` says who is sharing. A share's sound is accepted only with its
+  picture, doesn't move the active-speaker highlight, and isn't affected by muting. While someone shares,
+  they may send `MEDIASOUP_SCREEN_BITRATE` (1.5 Mbit/s) more than the usual limit.
 
 ### Reactions and raised hands
 
@@ -295,6 +438,30 @@ credentials made for that connection (valid 12 hours, derived from `TURN_SECRET`
 server). In development nothing needs setting: STUN uses Google's public server and TURN uses the coturn
 above. In production (`NODE_ENV=production`) TURN stays off until `TURN_URLS` and `TURN_SECRET` are set.
 See `apps/signaling/.env.example` for every setting.
+
+### Several signaling servers
+
+More than one signaling server can run behind the same web app. Each meeting lives on one server,
+because everything about it (its people, roles, chat and media router) is in that server's memory.
+Redis records which server that is (`apps/signaling/src/cluster.ts`):
+
+- **Joining:** `POST /meetings/:code/join` can go to any server. Its ticket names the server holding the
+  meeting (`server`), and the page connects Socket.IO there. A meeting nobody holds goes to the least
+  loaded server (by people in meetings against `MAX_SERVER_USERS`), and is reserved for it.
+- **Checking:** the server checks it holds the meeting when someone joins. If another server took it
+  meanwhile, the page is told `moved` and asks for a new ticket.
+- **Heartbeat:** every 5 seconds each server records that it is alive and how full it is, and renews
+  the meetings it holds. When the last person leaves, the meeting is let go.
+- **A server stops:** it is forgotten after 15 seconds. Pages cut off for 8 seconds ask for a new ticket,
+  which sends them to another server once the old one is forgotten. The meeting starts afresh there:
+  chat history, roles and the lock are lost with the old server.
+- **Redis goes down:** each server carries on alone, holding whatever meetings people bring to it.
+  `/health` reports `redis: "down"` without failing, so a load balancer does not take every server out.
+
+Each server needs `REDIS_URL`, its own `SIGNALING_PUBLIC_URL` (browsers connect to it directly), its
+own media ports and announced address, and a stable `SERVER_ID` (see `apps/signaling/.env.example`).
+The HTTP API (`NEXT_PUBLIC_SIGNALING_URL`) can be any of them, or a load balancer in front of all.
+To try two locally, start a second one with `PORT=5001 MEDIASOUP_PORT=41000 npm run dev:signaling`.
 
 ### When connections drop
 

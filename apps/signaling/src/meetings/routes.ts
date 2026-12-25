@@ -1,23 +1,39 @@
-// The meetings API, under /meetings (see packages/shared/src/meetings.ts):
-//   POST /meetings             → 201 { meeting }: a new meeting with a code the server picked
-//   GET  /meetings/:code       → 200 { meeting }, 404 if there is no such meeting
-//   POST /meetings/:code/join  → 200 JoinTicket: a short-lived token for the joinRoom event
+// The meetings API, under /meetings (the list of routes is in packages/shared/src/meetings.ts).
 //
-// Guests may use all three. A Bearer access token makes the caller the meeting's creator, and puts
-// the account's name in the join token (and, for the creator, the claim that makes them host).
+// Guests may start, open and join meetings. A Bearer access token makes the caller the meeting's
+// creator, and puts the account's name in the join token (and, for the creator, the claim that makes
+// them host). Scheduling, "my meetings", history, changing and deleting need an account.
 
 import express, { type Request } from "express";
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
-import { eq, sql } from "drizzle-orm";
-import { generateRoomId, isRoomId, type JoinTicket, type MeetingResponse } from "@together/shared";
+import { and, asc, desc, eq, exists, isNotNull, lt, or, sql } from "drizzle-orm";
+import {
+  checkSchedule,
+  cleanTitle,
+  generateRoomId,
+  isRoomId,
+  nextOccurrence,
+  type FileLinkResponse,
+  type HistoryDetail,
+  type HistoryResponse,
+  type HistorySummary,
+  type JoinTicket,
+  type MeetingInfo,
+  type MeetingRequest,
+  type MeetingResponse,
+  type MyMeetingsResponse,
+  type Schedule,
+} from "@together/shared";
 
 import { findById } from "../auth/routes.js";
 import { signJoinToken } from "../auth/tokens.js";
 import { serverFor } from "../cluster.js";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
-import { meetings, type Meeting } from "../db/schema.js";
-import { ApiFailure, brokenConstraint, handle, limited, notSignedIn, optionalUser } from "../http.js";
+import { chatMessages, meetingAttendees, meetingFiles, meetings, meetingSessions, type Meeting } from "../db/schema.js";
+import { sharedFileLink } from "../files.js";
+import { deleteSessions } from "./history.js";
+import { ApiFailure, brokenConstraint, handle, limited, notSignedIn, optionalUser, requireUser } from "../http.js";
 
 const GUEST_NAME = "Guest";
 // A clash is about one in 10^14 per existing meeting; a few tries are plenty.
@@ -30,7 +46,118 @@ const notFound = () =>
     "There's no meeting with this code. Check the link, or start a new meeting.",
   );
 
-const info = (m: Meeting): MeetingResponse => ({ meeting: { code: m.code, createdAt: m.createdAt.toISOString() } });
+/** How many past sessions one history request returns. */
+const HISTORY_PAGE = 30;
+/** The most chat messages one session's history shows (the newest are kept). */
+const HISTORY_CHAT_LIMIT = 5000;
+
+const notYours = () =>
+  new ApiFailure(403, "not-your-meeting", "Only the person who scheduled this meeting can change it.");
+const sessionNotFound = () => new ApiFailure(404, "meeting-not-found", "There's no such meeting in your history.");
+const invalid = (field: keyof Schedule | "title", message: string) =>
+  new ApiFailure(400, "invalid-input", message, { [field]: message });
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function scheduleOf(m: Meeting): Schedule | null {
+  if (!m.startsAt || m.durationMinutes === null || !m.timeZone) return null;
+  return {
+    startsAt: m.startsAt.toISOString(),
+    durationMinutes: m.durationMinutes,
+    timeZone: m.timeZone,
+    recurrence: (m.recurrence as Schedule["recurrence"]) ?? null,
+    repeatUntil: m.repeatUntil?.toISOString() ?? null,
+  };
+}
+
+const describe = (m: Meeting, userId: string | null): MeetingInfo => ({
+  code: m.code,
+  createdAt: m.createdAt.toISOString(),
+  title: m.title,
+  schedule: scheduleOf(m),
+  mine: userId !== null && m.createdBy === userId,
+});
+
+const info = (m: Meeting, userId: string | null): MeetingResponse => ({ meeting: describe(m, userId) });
+
+const SCHEDULE_PROBLEMS: Record<keyof Schedule, string> = {
+  startsAt: "Choose when the meeting starts.",
+  durationMinutes: "A meeting lasts from 5 minutes to 24 hours.",
+  timeZone: "Choose a time zone.",
+  recurrence: "Choose how often the meeting repeats.",
+  repeatUntil: "The last day must come after the first meeting.",
+};
+
+/**
+ * The changes asked for in a MeetingRequest body: only the fields present. A schedule needs an
+ * account, and a one-off meeting cannot be scheduled for a time that is over.
+ */
+function readRequest(body: unknown, userId: string | null): { title?: string | null; schedule?: Schedule | null } {
+  const input = (body && typeof body === "object" ? body : {}) as MeetingRequest;
+  const changes: { title?: string | null; schedule?: Schedule | null } = {};
+  if ("title" in input) {
+    const title = cleanTitle(input.title);
+    if (title === undefined) throw invalid("title", "A title is up to 200 characters.");
+    changes.title = title;
+  }
+  if ("schedule" in input && input.schedule !== undefined) {
+    if (input.schedule === null) changes.schedule = null;
+    else {
+      if (!userId) throw notSignedIn();
+      const checked = checkSchedule(input.schedule);
+      if (!checked.ok)
+        throw invalid(checked.field as keyof Schedule, SCHEDULE_PROBLEMS[checked.field as keyof Schedule]);
+      if (!nextOccurrence(checked.schedule)) throw invalid("startsAt", "That time has already passed.");
+      changes.schedule = checked.schedule;
+    }
+  }
+  return changes;
+}
+
+/** The database columns for a schedule (all null when it is removed). */
+const scheduleColumns = (schedule: Schedule | null) => ({
+  startsAt: schedule ? new Date(schedule.startsAt) : null,
+  durationMinutes: schedule?.durationMinutes ?? null,
+  timeZone: schedule?.timeZone ?? null,
+  recurrence: schedule?.recurrence ?? null,
+  repeatUntil: schedule?.repeatUntil ? new Date(schedule.repeatUntil) : null,
+});
+
+/** Sessions the user may see: of meetings they created, or that they attended signed in. */
+const canSeeSession = (userId: string) =>
+  or(
+    eq(meetings.createdBy, userId),
+    exists(
+      db
+        .select({ one: sql`1` })
+        .from(meetingAttendees)
+        .where(and(eq(meetingAttendees.sessionId, meetingSessions.id), eq(meetingAttendees.userId, userId))),
+    ),
+  );
+
+const summaryColumns = {
+  id: meetingSessions.id,
+  code: meetings.code,
+  title: meetings.title,
+  startedAt: meetingSessions.startedAt,
+  endedAt: meetingSessions.endedAt,
+  attendeeCount: sql<number>`(select count(*)::int from meeting_attendees where session_id = ${meetingSessions.id})`,
+  messageCount: sql<number>`(select count(*)::int from chat_messages where session_id = ${meetingSessions.id})`,
+};
+
+const summary = (row: {
+  id: string;
+  code: string;
+  title: string | null;
+  startedAt: Date;
+  endedAt: Date | null;
+  attendeeCount: number;
+  messageCount: number;
+}): HistorySummary => ({
+  ...row,
+  startedAt: row.startedAt.toISOString(),
+  endedAt: row.endedAt?.toISOString() ?? null,
+});
 
 const byAddress = (req: Request) => ipKeyGenerator(req.ip ?? "");
 
@@ -66,20 +193,27 @@ async function caller(userId: string | null) {
 
 export function meetingsRouter() {
   const router = express.Router();
+  router.use(express.json({ limit: "10kb" }));
 
   router.post(
     "/",
     createLimiter,
     optionalUser,
-    handle(async (_req, res) => {
+    handle(async (req, res) => {
       const user = await caller(res.locals.userId as string | null);
+      const { title, schedule } = readRequest(req.body, user?.id ?? null);
       for (let attempt = 0; attempt < CODE_ATTEMPTS; attempt++) {
         try {
           const [meeting] = await db
             .insert(meetings)
-            .values({ code: generateRoomId(), createdBy: user?.id ?? null })
+            .values({
+              code: generateRoomId(),
+              createdBy: user?.id ?? null,
+              title: title ?? null,
+              ...scheduleColumns(schedule ?? null),
+            })
             .returning();
-          res.status(201).json(info(meeting!));
+          res.status(201).json(info(meeting!, user?.id ?? null));
           return;
         } catch (error) {
           // The code is taken: the unique index decides, so two requests can never get the same one.
@@ -90,15 +224,199 @@ export function meetingsRouter() {
     }),
   );
 
+  // Before /:code, which would otherwise take these paths.
+  router.get(
+    "/mine",
+    requireUser,
+    handle(async (_req, res) => {
+      const user = await caller(res.locals.userId as string);
+      const rows = await db
+        .select()
+        .from(meetings)
+        .where(and(eq(meetings.createdBy, user!.id), isNotNull(meetings.startsAt)))
+        .orderBy(asc(meetings.startsAt))
+        .limit(500);
+      const now = new Date();
+      // Meetings with an occurrence still to come, the soonest first.
+      const upcoming = rows
+        .map((m) => ({ m, next: nextOccurrence(scheduleOf(m)!, now) }))
+        .filter((x) => x.next !== null)
+        .sort((a, b) => a.next!.start.getTime() - b.next!.start.getTime());
+      const body: MyMeetingsResponse = { meetings: upcoming.map((x) => describe(x.m, user!.id)) };
+      res.json(body);
+    }),
+  );
+
+  router.get(
+    "/history",
+    requireUser,
+    handle(async (req, res) => {
+      const user = await caller(res.locals.userId as string);
+      const before = typeof req.query.before === "string" ? new Date(req.query.before) : null;
+      if (before && Number.isNaN(before.getTime())) throw new ApiFailure(400, "invalid-input", "Bad ?before= time.");
+      const rows = await db
+        .select(summaryColumns)
+        .from(meetingSessions)
+        .innerJoin(meetings, eq(meetings.id, meetingSessions.meetingId))
+        .where(and(canSeeSession(user!.id), before ? lt(meetingSessions.startedAt, before) : undefined))
+        .orderBy(desc(meetingSessions.startedAt))
+        .limit(HISTORY_PAGE + 1);
+      const page = rows.slice(0, HISTORY_PAGE);
+      const body: HistoryResponse = {
+        sessions: page.map(summary),
+        more: rows.length > HISTORY_PAGE ? page.at(-1)!.startedAt.toISOString() : null,
+      };
+      res.json(body);
+    }),
+  );
+
+  router.get(
+    "/history/:id",
+    requireUser,
+    handle(async (req, res) => {
+      const user = await caller(res.locals.userId as string);
+      const id = req.params.id;
+      if (!UUID.test(id)) throw sessionNotFound();
+      const [row] = await db
+        .select(summaryColumns)
+        .from(meetingSessions)
+        .innerJoin(meetings, eq(meetings.id, meetingSessions.meetingId))
+        .where(and(eq(meetingSessions.id, id), canSeeSession(user!.id)));
+      // Someone else's meeting looks the same as one that doesn't exist.
+      if (!row) throw sessionNotFound();
+      const [attendees, chat, [session]] = await Promise.all([
+        db
+          .select()
+          .from(meetingAttendees)
+          .where(eq(meetingAttendees.sessionId, id))
+          .orderBy(asc(meetingAttendees.joinedAt)),
+        db
+          .select({
+            id: chatMessages.id,
+            name: chatMessages.name,
+            text: chatMessages.text,
+            sentAt: chatMessages.sentAt,
+            fileId: meetingFiles.id,
+            fileName: meetingFiles.name,
+            fileSize: meetingFiles.size,
+          })
+          .from(chatMessages)
+          .leftJoin(meetingFiles, eq(meetingFiles.id, chatMessages.fileId))
+          .where(eq(chatMessages.sessionId, id))
+          .orderBy(desc(chatMessages.sentAt))
+          .limit(HISTORY_CHAT_LIMIT),
+        db.select({ notes: meetingSessions.notes }).from(meetingSessions).where(eq(meetingSessions.id, id)),
+      ]);
+      const body: HistoryDetail = {
+        ...summary(row),
+        attendees: attendees.map((a) => ({
+          name: a.name,
+          guest: a.userId === null,
+          joinedAt: a.joinedAt.toISOString(),
+          leftAt: a.leftAt?.toISOString() ?? null,
+        })),
+        chat: chat.reverse().map((m) => ({
+          id: m.id,
+          name: m.name,
+          text: m.text,
+          sentAt: m.sentAt.toISOString(),
+          file: m.fileId && m.fileName && m.fileSize ? { id: m.fileId, name: m.fileName, size: m.fileSize } : null,
+        })),
+        notes: session?.notes ?? "",
+      };
+      res.json(body);
+    }),
+  );
+
+  // A download link for a file shared in a past meeting, for the same people who may read its history.
+  router.get(
+    "/history/:id/files/:fileId",
+    requireUser,
+    handle(async (req, res) => {
+      const user = await caller(res.locals.userId as string);
+      const { id, fileId } = req.params;
+      if (!UUID.test(id) || !UUID.test(fileId)) throw sessionNotFound();
+      const [row] = await db
+        .select({ id: meetingSessions.id })
+        .from(meetingSessions)
+        .innerJoin(meetings, eq(meetings.id, meetingSessions.meetingId))
+        .where(and(eq(meetingSessions.id, id), canSeeSession(user!.id)));
+      if (!row) throw sessionNotFound();
+      const url = await sharedFileLink(id, fileId);
+      if (url === "not-found") throw new ApiFailure(404, "meeting-not-found", "That file isn't in this meeting.");
+      if (url === "unavailable" || url === "invalid")
+        throw new ApiFailure(503, "unavailable", "Files can't be fetched right now. Try again later.");
+      const body: FileLinkResponse = { url };
+      res.json(body);
+    }),
+  );
+
   router.get(
     "/:code",
     lookupLimiter,
+    optionalUser,
     handle(async (req, res) => {
       const code = req.params.code;
       if (!isRoomId(code)) throw notFound();
       const [meeting] = await db.select().from(meetings).where(eq(meetings.code, code));
       if (!meeting) throw notFound();
-      res.json(info(meeting));
+      res.json(info(meeting, res.locals.userId as string | null));
+    }),
+  );
+
+  /** The meeting with this code, if the caller created it. */
+  const ownMeeting = async (code: string, userId: string) => {
+    if (!isRoomId(code)) throw notFound();
+    const [meeting] = await db.select().from(meetings).where(eq(meetings.code, code));
+    if (!meeting) throw notFound();
+    if (meeting.createdBy !== userId) throw notYours();
+    return meeting;
+  };
+
+  router.patch(
+    "/:code",
+    requireUser,
+    handle(async (req, res) => {
+      const user = await caller(res.locals.userId as string);
+      const current = await ownMeeting(req.params.code, user!.id);
+      const { title, schedule } = readRequest(req.body, user!.id);
+      if (title === undefined && schedule === undefined) {
+        res.json(info(current, user!.id));
+        return;
+      }
+      const [meeting] = await db
+        .update(meetings)
+        .set({
+          ...(title !== undefined && { title }),
+          ...(schedule !== undefined && scheduleColumns(schedule)),
+        })
+        .where(eq(meetings.code, req.params.code))
+        .returning();
+      if (!meeting) throw notFound();
+      res.json(info(meeting, user!.id));
+    }),
+  );
+
+  // Its history goes with it, shared files first (if the storage refuses, nothing is deleted, so no
+  // file is left without a record). Anyone in the room stays until they leave.
+  router.delete(
+    "/:code",
+    requireUser,
+    handle(async (req, res) => {
+      const user = await caller(res.locals.userId as string);
+      const meeting = await ownMeeting(req.params.code, user!.id);
+      const sessions = await db
+        .select({ id: meetingSessions.id })
+        .from(meetingSessions)
+        .where(eq(meetingSessions.meetingId, meeting.id));
+      try {
+        await deleteSessions(sessions.map((s) => s.id));
+      } catch (error) {
+        console.error("Deleting a meeting's files failed:", (error as Error).message);
+        throw new ApiFailure(503, "unavailable", "The meeting's files couldn't be deleted. Try again later.");
+      }
+      await db.delete(meetings).where(eq(meetings.code, req.params.code));
+      res.status(204).end();
     }),
   );
 

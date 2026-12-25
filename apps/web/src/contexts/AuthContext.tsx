@@ -162,15 +162,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [signedOut]);
 
   const callApi = useCallback<CallApi>(
-    async (path, method = "POST") => {
+    async (path, method = "POST", body) => {
       // Pages' effects run before this provider's, so the first call may come before the first renewal.
       if (!loadedRef.current) await renew();
       const send = () => {
         const token = accessTokenRef.current;
+        const headers: Record<string, string> = {};
+        if (token) headers.Authorization = `Bearer ${token}`;
+        if (body !== undefined) headers["Content-Type"] = "application/json";
         // No cookies: these routes identify the caller by the access token alone.
         return fetch(SERVER_URL + path, {
           method,
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
         });
       };
       const res = await send();

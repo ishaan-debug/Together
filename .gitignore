@@ -6,3 +6,6 @@ out/
 .env.*.local
 next-env.d.ts
 *.tsbuildinfo
+
+# Copied from node_modules before dev and build (apps/web/scripts/copy-mediapipe.mjs).
+apps/web/public/mediapipe/
