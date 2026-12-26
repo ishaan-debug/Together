@@ -6,6 +6,7 @@
 //   GET    /meetings/history      → 200 HistoryResponse: past meetings the caller attended or created
 //   GET    /meetings/history/:id  → 200 HistoryDetail, or 404
 //   GET    /meetings/history/:id/files/:fileId → 200 FileLinkResponse: download a file shared there
+//   GET    /meetings/history/:id/recordings/:recordingId → 200 FileLinkResponse: download a recording
 //   GET    /meetings/:code        → 200 MeetingResponse, or 404 if no such meeting
 //   PATCH  /meetings/:code        → 200 MeetingResponse: change the title or schedule (creator only)
 //   DELETE /meetings/:code        → 204: the meeting and its history go (creator only)
@@ -65,14 +66,66 @@ export type HistoryAttendee = {
 
 export type HistoryMessage = { id: string; name: string; text: string; sentAt: string; file: SharedFile | null };
 
+/**
+ * A recording of the session (roadmap 3.8). "recording": still going; "processing": being made into
+ * one video; "ready": download it with GET /meetings/history/:id/recordings/:recordingId; "failed".
+ * Recordings are deleted RECORDING_RETENTION_DAYS after they end, sooner than the rest of the history.
+ */
+export type HistoryRecording = {
+  id: string;
+  status: "recording" | "processing" | "ready" | "failed";
+  startedAt: string;
+  endedAt: string | null;
+  /** Who started it. */
+  by: string;
+  /** Seconds, once ready. */
+  duration: number | null;
+  /** Bytes, once ready. */
+  size: number | null;
+  /** When it will be deleted. */
+  expiresAt: string;
+  /** What was said (roadmap 3.9). */
+  transcript: TranscriptState;
+};
+
+/**
+ * "off": the server does not transcribe. "pending": waiting for the recording, or being transcribed.
+ * "ready": `segments` holds it. "failed".
+ */
+export type TranscriptState =
+  { status: "off" | "pending" | "failed" } | { status: "ready"; segments: TranscriptSegment[] };
+
+/** One stretch of speech: who said it, and when, in seconds from the start of the recording. */
+export type TranscriptSegment = { name: string; start: number; end: number; text: string };
+
+/**
+ * Numbers about the session (roadmap 3.10), for the meeting's creator only. One entry per attendee row
+ * (someone who joined twice in separate visits appears twice). `talkSeconds`: how long their
+ * microphone carried speech. `quality`: how many of the server's checks (every 2 seconds while their
+ * media flowed) found their connection good, weak and poor.
+ */
+export type HistoryAnalytics = {
+  people: {
+    name: string;
+    guest: boolean;
+    joinedAt: string;
+    leftAt: string | null;
+    talkSeconds: number;
+    quality: { good: number; weak: number; poor: number };
+  }[];
+};
+
 export type HistoryDetail = HistorySummary & {
   attendees: HistoryAttendee[];
   chat: HistoryMessage[];
   /** The meeting's shared notes, as they were when it ended. */
   notes: string;
+  recordings: HistoryRecording[];
+  /** Null unless you created the meeting. */
+  analytics: HistoryAnalytics | null;
 };
 
-/** GET /meetings/history/:id/files/:fileId: a link that downloads the file, working for a few minutes. */
+/** GET /meetings/history/:id/files/:fileId and …/recordings/:recordingId: a link that downloads the file, working for a few minutes. */
 export type FileLinkResponse = { url: string };
 
 export type MeetingResponse = { meeting: MeetingInfo };

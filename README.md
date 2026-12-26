@@ -31,6 +31,9 @@ npm run lint             # ESLint over the whole repo
 npm run format           # Prettier; format:check only reports
 ```
 
+Optional: FFmpeg on the signaling server's machine to record meetings (e.g. `brew install ffmpeg` or
+`apt install ffmpeg`), and whisper.cpp to transcribe them (see Recording and transcripts).
+
 CI (`.github/workflows/ci.yml`) runs typecheck, lint, format check and build on every push to `master` and
 `production-new`, and on pull requests. A second job runs every migration on an empty PostgreSQL and checks
 that the committed migrations match the schema.
@@ -55,7 +58,7 @@ npm run services:down    # stop them (data is kept in Docker volumes)
 | PostgreSQL 17 | `localhost:5433` | user `together`, password `together-dev`, database `together`. Port 5433 avoids a local install on 5432. |
 | Redis 8 | `localhost:6379` | Which signaling server holds each meeting (see "Several signaling servers"). |
 | coturn (TURN) | `turn:localhost:3478` | Time-limited credentials derived from `TURN_SECRET`. Relay ports 49160–49200/udp. |
-| SeaweedFS (S3) | `http://localhost:8333` | Shared files. Keys `together` / `together-dev-storage` (`services/seaweedfs-s3.json`); the signaling server creates bucket `together-dev`. MinIO would do too, but its images are no longer published. |
+| SeaweedFS (S3) | `http://localhost:8333` | Shared files and recordings. Keys `together` / `together-dev-storage` (`services/seaweedfs-s3.json`); the signaling server creates bucket `together-dev`. MinIO would do too, but its images are no longer published. |
 
 The defaults are for local development only; override them in a root `.env` (see `.env.example`).
 To test calls from a phone on the same Wi-Fi, set `TURN_EXTERNAL_IP` to this machine's LAN address.
@@ -139,7 +142,7 @@ meetings and lists the ones coming up.
     meeting can be joined at any time, like any other; the schedule is for calendars and reminders.
   - Guests can still start a meeting right away, but scheduling needs an account.
 - **History:** each time a meeting's room is open (first person in to last person out) is saved as a
-  session, with who attended and the chat.
+  session, with who attended and the chat (and its notes, files, recordings and analytics, below).
   - Everyone who gets in is recorded, guests included, also if their call then fails. People still in
     the waiting room are not.
   - Recording never holds up the meeting: if the database is slow or down, the meeting carries on and the
@@ -209,6 +212,51 @@ meetings and lists the ones coming up.
   ```
 - The code is `apps/signaling/src/storage.ts`, `files.ts` and `notes.ts`; on the page,
   `components/Chat.tsx`, `components/Notes.tsx` and `hooks/useMeetingNotes.ts`.
+
+### Recording and transcripts
+
+- **Recording:** the host has a **Record** button. Everyone in the meeting sees a red **Recording**
+  indicator with how long it has run and who started it, and is told when it starts and stops; anyone
+  who joins while it records is told too. Only the host can start or stop it (the server refuses anyone
+  else). It stops when the host stops it, when the meeting ends, or after `RECORDING_MAX_MINUTES`
+  (default 240).
+- **How:** the server copies every microphone, camera, shared screen and shared tab's sound in the room
+  to its own FFmpeg process (a plain RTP transport per producer on the room's mediasoup router), which
+  writes it to a file without re-encoding: cheap during the call. A camera turned on or a share started
+  while it records gets a file from then.
+  - When it stops, one FFmpeg run makes the files into one MP4 (H.264 1280×720 and AAC) in the
+    background, one recording at a time: everyone's sound mixed, each camera in its own cell of a grid (as many as
+    were on at once), and a shared screen filling the picture while it is shared. It
+    is uploaded to the storage (`recordings/<session>/<id>.mp4`) and the files on disk are deleted.
+  - A server that stops mid-recording loses it; at its next start it marks it failed.
+- **Transcripts:** with whisper.cpp set up (`WHISPER_PATH`, `WHISPER_MODEL`), each person's microphone
+  is then transcribed separately on the server, so each line says who said it, with its time in the
+  recording. Nothing leaves the server. Without whisper.cpp there is no transcript.
+- **In the history:** each recording, with its download, who started it, when it will be deleted and its
+  transcript, for the same people who can read the meeting's history. The page refreshes by itself while
+  a recording is being prepared. Recordings are deleted `RECORDING_RETENTION_DAYS` (default 30) after
+  they end, sooner than the rest of the history, the video first; and with the meeting if it is deleted.
+- **Needs:** the storage (see Files and notes) and FFmpeg with libx264 (`FFMPEG_PATH`, default `ffmpeg`);
+  disk space in `RECORDING_DIR` while recording (at the default bitrate limits, up to about 0.7 GB an
+  hour per person, and as much again for a shared screen); and spare CPU afterwards for encoding and
+  transcribing. Without storage or FFmpeg the
+  Record button is not shown and `/health` says `"recording": "off"`.
+- The code is `apps/signaling/src/media/recorder.ts`; on the page, the Record button in
+  `components/VideoController.tsx`, the indicator in `components/Room.tsx`, and the history in
+  `components/MeetingHistory.tsx`. The table is `recordings` (migration `0004_recordings_and_analytics`).
+
+### Meeting analytics
+
+The meeting's creator, and nobody else, sees analytics on each past meeting's history page: how long it
+lasted, how many people were in it over time (a chart), and for each attendee how long they talked and
+how good their connection was (the share of the server's checks that found it good, weak or poor).
+
+- Talk time comes from the server's audio level observer: each half second a microphone is above
+  -50 dBov counts. Muted microphones send nothing, so they never count.
+- Connection quality uses the same checks as the in-call indicator (every 2 seconds while media flows;
+  see Video quality and weak connections).
+- Both are saved with the attendee when they leave the meeting, so a server that crashes loses the
+  numbers of the people in its meetings at the time. The columns are on `meeting_attendees`.
 
 ### Who is in the meeting
 

@@ -1,6 +1,7 @@
 // Runtime configuration, read once from environment variables at startup.
 
-import { availableParallelism, hostname } from "node:os";
+import { availableParallelism, hostname, tmpdir } from "node:os";
+import { join } from "node:path";
 import { isIP } from "node:net";
 
 const isProduction = process.env.NODE_ENV === "production";
@@ -291,6 +292,30 @@ export const config = {
     perSession: parseCount("FILES_PER_MEETING", 100, 1),
     /** How long an upload form and a download link work. */
     linkSeconds: 5 * 60,
+  },
+  recording: {
+    /** The FFmpeg program (roadmap 3.8). Recording is off if it cannot be run at startup. */
+    ffmpegPath: process.env.FFMPEG_PATH?.trim() || "ffmpeg",
+    /**
+     * Where each person's sound and video is written while a meeting is recorded, until it is made into
+     * one video and uploaded. Needs room: up to about 0.7 GB an hour per person sending.
+     */
+    dir: process.env.RECORDING_DIR?.trim() || join(tmpdir(), "together-recordings"),
+    /** Recordings are deleted this many days after they end. */
+    retentionDays: parseCount("RECORDING_RETENTION_DAYS", 30, 1),
+    /** A recording stops by itself after this long. */
+    maxMinutes: parseCount("RECORDING_MAX_MINUTES", 240, 1),
+  },
+  transcription: {
+    /**
+     * whisper.cpp's whisper-cli program and a model file (roadmap 3.9). Recordings are transcribed only
+     * when both are set and the program runs.
+     */
+    whisperPath: process.env.WHISPER_PATH?.trim() || null,
+    model: process.env.WHISPER_MODEL?.trim() || null,
+    /** A language code such as "en", or "auto" to detect it. English-only (.en) models need "en". */
+    language: process.env.WHISPER_LANGUAGE?.trim() || "auto",
+    threads: parseCount("WHISPER_THREADS", Math.min(4, availableParallelism()), 1),
   },
   media: {
     /**

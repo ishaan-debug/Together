@@ -1,5 +1,6 @@
 // Meeting history (roadmap 3.5): each time a meeting's room is open is a session, saved with who
-// attended, what was said in the chat, the files shared and the notes (3.7).
+// attended, what was said in the chat, the files shared and the notes (3.7), and for each attendee
+// their talk time and connection quality (3.10). Recordings (3.8) are saved by media/recorder.ts.
 //
 // rooms.ts calls these as things happen and never waits for them: the meeting carries on if the
 // database is slow or down, and only the history is incomplete (the failure is logged). Each room's
@@ -11,8 +12,8 @@ import type { ChatMessage, ParticipantId, RoomId } from "@together/shared";
 
 import { config } from "../config.js";
 import { db } from "../db/index.js";
-import { chatMessages, meetingAttendees, meetingFiles, meetings, meetingSessions } from "../db/schema.js";
-import { deleteObjects, fileKey } from "../storage.js";
+import { chatMessages, meetingAttendees, meetingFiles, meetings, meetingSessions, recordings } from "../db/schema.js";
+import { deleteObjects, fileKey, recordingKey } from "../storage.js";
 
 /** Notes are saved this long after the last change, so typing is not one write per keystroke. */
 export const NOTES_SAVE_DELAY_MS = 5000;
@@ -100,12 +101,21 @@ export function attended(roomId: RoomId, who: { id: ParticipantId; userId: strin
   );
 }
 
-/** Someone left for good (not a dropped connection that came back). */
-export function attendeeLeft(roomId: RoomId, participantId: ParticipantId) {
+/** What the server measured about someone while they were in the meeting (roadmap 3.10). */
+export type AttendeeStats = { talkMs: number; quality: { good: number; weak: number; poor: number } };
+
+/** Someone left for good (not a dropped connection that came back), with what was measured. */
+export function attendeeLeft(roomId: RoomId, participantId: ParticipantId, stats: AttendeeStats) {
   later(roomId, "noting who left", (sessionId) =>
     db
       .update(meetingAttendees)
-      .set({ leftAt: sql`now()` })
+      .set({
+        leftAt: sql`now()`,
+        talkMs: stats.talkMs,
+        qualityGood: stats.quality.good,
+        qualityWeak: stats.quality.weak,
+        qualityPoor: stats.quality.poor,
+      })
       .where(and(eq(meetingAttendees.sessionId, sessionId), eq(meetingAttendees.participantId, participantId))),
   );
 }
@@ -180,7 +190,7 @@ export async function closeLeftoverSessions(): Promise<number> {
   return ended.length;
 }
 
-/** History older than HISTORY_RETENTION_DAYS goes, with its attendees and chat (the foreign keys cascade). */
+/** History older than HISTORY_RETENTION_DAYS goes, with its attendees, chat and recordings (the foreign keys cascade). */
 export async function deleteOldHistory(): Promise<number> {
   const cutoff = new Date(Date.now() - config.meetings.historyRetentionDays * 24 * 60 * 60 * 1000);
   const expired = await db
@@ -191,7 +201,7 @@ export async function deleteOldHistory(): Promise<number> {
 }
 
 /**
- * Deletes sessions with everything in them. Their stored files go first: if the storage refuses, the
+ * Deletes sessions with everything in them. Their stored files and recordings go first: if the storage refuses, the
  * rows stay, so the next clean-up tries again and no file is left behind without a record of it.
  */
 export async function deleteSessions(ids: string[]): Promise<number> {
@@ -200,8 +210,13 @@ export async function deleteSessions(ids: string[]): Promise<number> {
     .select({ id: meetingFiles.id, sessionId: meetingFiles.sessionId })
     .from(meetingFiles)
     .where(inArray(meetingFiles.sessionId, ids));
+  const videos = await db
+    .select({ id: recordings.id, sessionId: recordings.sessionId })
+    .from(recordings)
+    .where(and(inArray(recordings.sessionId, ids), eq(recordings.status, "ready")));
+  const keys = [...files.map((f) => fileKey(f.sessionId, f.id)), ...videos.map((r) => recordingKey(r.sessionId, r.id))];
   // Without storage settings the files cannot be reached (or never existed): only the rows go.
-  if (files.length > 0 && config.storage) await deleteObjects(files.map((f) => fileKey(f.sessionId, f.id)));
+  if (keys.length > 0 && config.storage) await deleteObjects(keys);
   const deleted = await db
     .delete(meetingSessions)
     .where(inArray(meetingSessions.id, ids))

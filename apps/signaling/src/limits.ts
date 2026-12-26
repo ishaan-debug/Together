@@ -53,6 +53,9 @@ export const EVENT_LIMITS: Record<keyof ClientToServerEvents, EventLimit | null>
   fileLink: per(30, 60),
   // The notes pad sends at most every half second or so while someone types.
   editNotes: per(30, 10),
+  // Starting and stopping a recording: a host clicking on and off, not a stream.
+  startRecording: per(5, 60),
+  stopRecording: per(5, 60),
   // Lowering your hand is never refused.
   raiseHand: per(10, 10),
   // A host may act on everyone in a full meeting, or let in a long waiting list, in a short time.

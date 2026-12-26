@@ -15,6 +15,7 @@ import {
   nextOccurrence,
   type FileLinkResponse,
   type HistoryDetail,
+  type HistoryRecording,
   type HistoryResponse,
   type HistorySummary,
   type JoinTicket,
@@ -30,7 +31,17 @@ import { signJoinToken } from "../auth/tokens.js";
 import { serverFor } from "../cluster.js";
 import { config } from "../config.js";
 import { db } from "../db/index.js";
-import { chatMessages, meetingAttendees, meetingFiles, meetings, meetingSessions, type Meeting } from "../db/schema.js";
+import {
+  chatMessages,
+  meetingAttendees,
+  meetingFiles,
+  meetings,
+  meetingSessions,
+  recordings,
+  type Meeting,
+  type Recording,
+} from "../db/schema.js";
+import { downloadLink, recordingKey, storageIsUp } from "../storage.js";
 import { sharedFileLink } from "../files.js";
 import { deleteSessions } from "./history.js";
 import { ApiFailure, brokenConstraint, handle, limited, notSignedIn, optionalUser, requireUser } from "../http.js";
@@ -144,6 +155,23 @@ const summaryColumns = {
   attendeeCount: sql<number>`(select count(*)::int from meeting_attendees where session_id = ${meetingSessions.id})`,
   messageCount: sql<number>`(select count(*)::int from chat_messages where session_id = ${meetingSessions.id})`,
 };
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const describeRecording = (r: Recording): HistoryRecording => ({
+  id: r.id,
+  status: r.status as HistoryRecording["status"],
+  startedAt: r.startedAt.toISOString(),
+  endedAt: r.endedAt?.toISOString() ?? null,
+  by: r.startedByName,
+  duration: r.durationSeconds,
+  size: r.size,
+  expiresAt: new Date((r.endedAt ?? r.startedAt).getTime() + config.recording.retentionDays * DAY_MS).toISOString(),
+  transcript:
+    r.transcriptStatus === "ready"
+      ? { status: "ready", segments: r.transcript ?? [] }
+      : { status: r.transcriptStatus as "off" | "pending" | "failed" },
+});
 
 const summary = (row: {
   id: string;
@@ -277,14 +305,15 @@ export function meetingsRouter() {
       const user = await caller(res.locals.userId as string);
       const id = req.params.id;
       if (!UUID.test(id)) throw sessionNotFound();
-      const [row] = await db
-        .select(summaryColumns)
+      const [found] = await db
+        .select({ ...summaryColumns, createdBy: meetings.createdBy })
         .from(meetingSessions)
         .innerJoin(meetings, eq(meetings.id, meetingSessions.meetingId))
         .where(and(eq(meetingSessions.id, id), canSeeSession(user!.id)));
       // Someone else's meeting looks the same as one that doesn't exist.
-      if (!row) throw sessionNotFound();
-      const [attendees, chat, [session]] = await Promise.all([
+      if (!found) throw sessionNotFound();
+      const { createdBy, ...row } = found;
+      const [attendees, chat, [session], videos] = await Promise.all([
         db
           .select()
           .from(meetingAttendees)
@@ -306,6 +335,7 @@ export function meetingsRouter() {
           .orderBy(desc(chatMessages.sentAt))
           .limit(HISTORY_CHAT_LIMIT),
         db.select({ notes: meetingSessions.notes }).from(meetingSessions).where(eq(meetingSessions.id, id)),
+        db.select().from(recordings).where(eq(recordings.sessionId, id)).orderBy(asc(recordings.startedAt)),
       ]);
       const body: HistoryDetail = {
         ...summary(row),
@@ -323,6 +353,21 @@ export function meetingsRouter() {
           file: m.fileId && m.fileName && m.fileSize ? { id: m.fileId, name: m.fileName, size: m.fileSize } : null,
         })),
         notes: session?.notes ?? "",
+        recordings: videos.map(describeRecording),
+        // Talk time and connection quality are for the meeting's creator only (roadmap 3.10).
+        analytics:
+          createdBy === user!.id
+            ? {
+                people: attendees.map((a) => ({
+                  name: a.name,
+                  guest: a.userId === null,
+                  joinedAt: a.joinedAt.toISOString(),
+                  leftAt: a.leftAt?.toISOString() ?? null,
+                  talkSeconds: Math.round(a.talkMs / 1000),
+                  quality: { good: a.qualityGood, weak: a.qualityWeak, poor: a.qualityPoor },
+                })),
+              }
+            : null,
       };
       res.json(body);
     }),
@@ -347,6 +392,38 @@ export function meetingsRouter() {
       if (url === "unavailable" || url === "invalid")
         throw new ApiFailure(503, "unavailable", "Files can't be fetched right now. Try again later.");
       const body: FileLinkResponse = { url };
+      res.json(body);
+    }),
+  );
+
+  // A download link for a recording of a past meeting, for the same people who may read its history.
+  router.get(
+    "/history/:id/recordings/:recordingId",
+    requireUser,
+    handle(async (req, res) => {
+      const user = await caller(res.locals.userId as string);
+      const { id, recordingId } = req.params;
+      if (!UUID.test(id) || !UUID.test(recordingId)) throw sessionNotFound();
+      const [row] = await db
+        .select({ startedAt: recordings.startedAt, title: meetings.title, code: meetings.code })
+        .from(recordings)
+        .innerJoin(meetingSessions, eq(meetingSessions.id, recordings.sessionId))
+        .innerJoin(meetings, eq(meetings.id, meetingSessions.meetingId))
+        .where(
+          and(
+            eq(recordings.id, recordingId),
+            eq(recordings.sessionId, id),
+            eq(recordings.status, "ready"),
+            canSeeSession(user!.id),
+          ),
+        );
+      if (!row) throw new ApiFailure(404, "meeting-not-found", "That recording isn't available.");
+      if (!storageIsUp())
+        throw new ApiFailure(503, "unavailable", "Recordings can't be fetched right now. Try again later.");
+      // e.g. "Weekly planning 2026-12-25 14.30.mp4", in UTC.
+      const when = row.startedAt.toISOString().slice(0, 16).replace("T", " ").replace(":", ".");
+      const name = `${row.title ?? row.code} ${when}.mp4`.replace(/[\\/:*?"<>|]/g, "_");
+      const body: FileLinkResponse = { url: await downloadLink(recordingKey(id, recordingId), name) };
       res.json(body);
     }),
   );

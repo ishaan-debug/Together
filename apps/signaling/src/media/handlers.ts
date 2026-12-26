@@ -35,6 +35,7 @@ import type { types } from "mediasoup";
 
 import { config } from "../config.js";
 import type { AppSocket, Member } from "../rooms.js";
+import { recordProducer } from "./recorder.js";
 import { createWebRtcTransport, type ProducerData } from "./sfu.js";
 
 /** One person's media on the server. */
@@ -222,12 +223,13 @@ export function registerMediaHandlers(socket: AppSocket, { inOrder, others, sock
         producer.close();
         return fail("unknown-transport");
       }
-      // Microphones go to the room's speaker observer (which drops them when they close); a shared
+      // Microphones go to the room's speaker and level observers (which drop them when they close); a shared
       // tab's sound does not, so playing a video does not make the presenter the speaker. A muted
       // microphone is not passed on until it is turned on (see syncMicrophone in rooms.ts).
       if (source === "mic") {
         if (!member.media.audio) await producer.pause();
         await member.router.appData.speakers?.addProducer({ producerId: producer.id });
+        await member.router.appData.levels?.addProducer({ producerId: producer.id });
       }
       // One of each source: a new one replaces the old (whose copies then close).
       update(member, () => {
@@ -244,6 +246,8 @@ export function registerMediaHandlers(socket: AppSocket, { inOrder, others, sock
         // One share at a time: this one takes over.
         shareStarted(member);
       }
+      // Recorded from now if the meeting is being recorded.
+      recordProducer(member.roomId, producer, { participantId: member.id, name: member.name, source });
       const info: ProducerInfo = { id: producer.id, participantId: member.id, kind, source };
       for (const other of others(member)) socketOf(other)?.emit("producerAdded", info);
       return { id: producer.id };

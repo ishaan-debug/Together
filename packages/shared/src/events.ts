@@ -213,6 +213,23 @@ export type ChatError = "not-in-room" | "invalid" | "too-fast";
 
 export type ChatReply = { ok: true; message: ChatMessage } | { ok: false; error: ChatError };
 
+// --- Recording (roadmap 3.8) ------------------------------------------------------------------------
+
+/**
+ * A recording in progress: everyone in the room is shown it, newcomers included. `since` is when it
+ * started (milliseconds since 1970, the server's clock); `by` is the host who started it.
+ */
+export type RecordingState = { since: number; by: string };
+
+/**
+ * Why a recording could not be started or stopped. "not-allowed": only the host records.
+ * "unavailable": recording is off on this server (no storage or no FFmpeg), or the meeting's history
+ * could not be saved. "already": it is already recording (start) or not recording (stop).
+ */
+export type RecordingError = "not-in-room" | "not-allowed" | "unavailable" | "already" | "too-fast";
+
+export type RecordingReply = { ok: true } | { ok: false; error: RecordingError };
+
 // --- Reactions and raised hands ---------------------------------------------------------------------
 
 /** Someone's reaction (one of REACTIONS), shown for a moment on their tile. Not kept by the server. */
@@ -293,6 +310,10 @@ export type JoinSuccess = {
   notes: Notes;
   /** Whether files can be shared here, and how large (null: file sharing is off). */
   files: { maxBytes: number } | null;
+  /** The recording going on now, if any. */
+  recording: RecordingState | null;
+  /** Whether this server can record meetings (the host's Record button). */
+  canRecord: boolean;
 };
 
 /**
@@ -336,6 +357,11 @@ export interface ServerToClientEvents {
   chatMessage: (message: ChatMessage) => void;
   /** Someone changed the meeting's notes (never sent for your own change: the editNotes reply covers it). */
   notesUpdated: (payload: Notes & { by: string }) => void;
+  /**
+   * The meeting started or stopped being recorded (null: stopped). `by` is who did it, or null when
+   * the server stopped it (it reached its longest length, or it failed).
+   */
+  recordingChanged: (payload: { recording: RecordingState | null; by: string | null }) => void;
   /** Someone in your room reacted, you included. Raised hands come as participantUpdated instead. */
   reaction: (reaction: ReactionEvent) => void;
   /**
@@ -396,6 +422,10 @@ export interface ClientToServerEvents {
   fileLink: (payload: { fileId: string }, ack: (reply: FileLinkReply) => void) => void;
   /** Replace the meeting's notes with `text`, if they are still at version `base`. */
   editNotes: (payload: { text: string; base: number }, ack: (reply: NotesReply) => void) => void;
+  /** Host only: start recording the meeting; everyone is told with recordingChanged. */
+  startRecording: (payload: Record<string, never>, ack: (reply: RecordingReply) => void) => void;
+  /** Host only: stop the recording. It is made into one video and appears in the meeting's history. */
+  stopRecording: (payload: Record<string, never>, ack: (reply: RecordingReply) => void) => void;
   /** React with one of REACTIONS; everyone in the room, you included, gets it as `reaction`. */
   react: (payload: { emoji: Reaction }, ack: (reply: ReactionReply) => void) => void;
   /**

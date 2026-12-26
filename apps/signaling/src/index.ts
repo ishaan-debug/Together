@@ -14,11 +14,13 @@ import { apiErrorHandler } from "./http.js";
 import { describeMediaServer, startMediaServer } from "./media/sfu.js";
 import { closeLeftoverSessions, deleteOldHistory, deleteUnsharedFiles } from "./meetings/history.js";
 import { startStorage, storageIsUp } from "./storage.js";
+import { deleteOldRecordings, describeRecorder, recordingAvailable, startRecorder } from "./media/recorder.js";
 import { meetingsRouter } from "./meetings/routes.js";
 import { clusterIsUp, describeUrl as describeRedis, startCluster, stopCluster } from "./cluster.js";
 import { allowConnection } from "./limits.js";
 import {
   announceActiveSpeakers,
+  announceRecordingStops,
   registerRoomHandlers,
   serverLoad,
   watchNetworkQuality,
@@ -61,8 +63,11 @@ try {
   process.exit(1);
 }
 
-// Storage for shared files. Optional: without it, file sharing is off and meetings work as before.
+// Storage for shared files and recordings. Optional: without it, file sharing and recording are off
+// and meetings work as before.
 await startStorage();
+// Recording needs FFmpeg (and, to transcribe, whisper.cpp); without it, recording is off.
+await startRecorder();
 
 // Meetings this server had open when it last stopped have ended (before any room can open here).
 try {
@@ -95,8 +100,10 @@ app.get("/health", async (_req, res) => {
     status: database === "ok" && redis === "ok" ? "ok" : "degraded",
     database,
     redis,
-    // File sharing only; "off" when not configured or unreachable at startup.
+    // File sharing and recordings; "off" when not configured or unreachable at startup.
     storage: storageIsUp() ? "ok" : "off",
+    // "off" without storage or FFmpeg.
+    recording: recordingAvailable() ? "ok" : "off",
     server: config.cluster.serverId,
     uptime: process.uptime(),
   });
@@ -106,12 +113,13 @@ app.use("/auth", authRouter());
 app.use("/meetings", meetingsRouter());
 app.use(apiErrorHandler);
 
-// Remove sign-ins that can no longer be used, and history older than HISTORY_RETENTION_DAYS, at
-// startup and then every hour.
+// Remove sign-ins that can no longer be used, history older than HISTORY_RETENTION_DAYS and recordings
+// older than RECORDING_RETENTION_DAYS, at startup and then every hour.
 const cleanUp = () => {
   deleteExpiredSessions().catch((error: unknown) => console.error("Removing expired sign-ins failed:", error));
   deleteOldHistory().catch((error: unknown) => console.error("Removing old meeting history failed:", error));
   deleteUnsharedFiles().catch((error: unknown) => console.error("Removing unshared uploads failed:", error));
+  deleteOldRecordings().catch((error: unknown) => console.error("Removing old recordings failed:", error));
 };
 void cleanUp();
 setInterval(cleanUp, 60 * 60 * 1000).unref();
@@ -147,6 +155,7 @@ io.use((socket, next) => {
 });
 
 announceActiveSpeakers(io);
+announceRecordingStops(io);
 watchNetworkQuality(io);
 io.on("connection", (socket) => {
   registerRoomHandlers(io, socket);
@@ -161,4 +170,5 @@ server.listen(config.port, () => {
   const { stunUrls, turnUrls, transportPolicy } = config.ice;
   console.log(`ICE: ${stunUrls.length} STUN, ${turnUrls.length} TURN URL(s), policy "${transportPolicy}"`);
   console.log(`Media server: ${describeMediaServer()}`);
+  console.log(`Recording: ${describeRecorder()}`);
 });

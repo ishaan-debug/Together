@@ -1,12 +1,14 @@
-// S3-compatible storage for files shared in meetings (roadmap 3.7): MinIO in development, any S3 in
-// production.
+// S3-compatible storage for files shared in meetings (roadmap 3.7) and recordings (3.8): SeaweedFS in
+// development, any S3 in production.
 //
-// Files never pass through this server. A browser uploads straight to the storage with a signed form
+// Shared files never pass through this server. A browser uploads straight to the storage with a signed form
 // (a presigned POST) that names the one object it may write and caps its size; downloads are signed
 // links that work for a few minutes and always download, never open in the browser.
 //
-// Storage is optional. If it is not configured, or cannot be reached at startup, file sharing is off
-// and meetings work as before.
+// Recordings are made on this server and uploaded from it.
+//
+// Storage is optional. If it is not configured, or cannot be reached at startup, file sharing and
+// recording are off and meetings work as before.
 
 import {
   CreateBucketCommand,
@@ -15,8 +17,11 @@ import {
   HeadBucketCommand,
   HeadObjectCommand,
   PutBucketCorsCommand,
+  PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
 import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
@@ -31,6 +36,11 @@ const clientFor = (endpoint: string | null) =>
     ...(endpoint && { endpoint }),
     forcePathStyle: settings.forcePathStyle,
     credentials: { accessKeyId: settings.accessKeyId, secretAccessKey: settings.secretAccessKey },
+    // Since early 2025 the SDK adds checksums to every upload by default, framing streamed bodies as
+    // "aws-chunked". AWS understands that; many S3-compatible stores don't, and would keep the framing as
+    // part of the file. Only operations that require a checksum (deleting several objects) send one.
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
     // Fail fast rather than hold up a request while the storage is unreachable.
     requestHandler: { connectionTimeout: 3000, requestTimeout: 10000 },
   });
@@ -107,6 +117,28 @@ async function allowBrowsers() {
 
 /** The object a shared file is kept in. */
 export const fileKey = (sessionId: string, fileId: string) => `files/${sessionId}/${fileId}`;
+
+/** The object a recording's video is kept in. */
+export const recordingKey = (sessionId: string, recordingId: string) => `recordings/${sessionId}/${recordingId}.mp4`;
+
+/**
+ * Uploads a file from this server's disk (a finished recording). One request, so at most 5 GB: the
+ * longest recording (RECORDING_MAX_MINUTES) stays well under that.
+ */
+export async function uploadFromDisk(key: string, path: string, contentType: string): Promise<number> {
+  if (!s3 || !settings) throw new Error("Storage is not configured");
+  const { size } = await stat(path);
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: settings.bucket,
+      Key: key,
+      Body: createReadStream(path),
+      ContentLength: size,
+      ContentType: contentType,
+    }),
+  );
+  return size;
+}
 
 /**
  * A form the browser posts the file to (as multipart/form-data: these fields, then `file`). The

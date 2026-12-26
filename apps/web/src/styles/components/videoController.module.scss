@@ -60,6 +60,12 @@
   .sharing {
     background-color: #7dd3fc;
   }
+
+  // The meeting is being recorded (the host's Record button).
+  .recording {
+    background-color: #c62828;
+    color: #fff;
+  }
 }
 
 @supports (backdrop-filter: blur(12px)) {

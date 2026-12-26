@@ -1,0 +1,176 @@
+// Meeting analytics on a past meeting's page (components/MeetingAnalytics.tsx). Thin marks with
+// rounded ends, hairline grid, text in the page's own inks.
+
+.analytics {
+  margin-top: 1.4em;
+  padding-top: 1em;
+  border-top: 1px solid #e7e7e7;
+
+  h2 {
+    margin: 0 0 0.2em;
+    font-size: 1.15em;
+    line-height: 1.3;
+  }
+
+  h3 {
+    margin: 1.2em 0 0.5em;
+    font-size: 1em;
+    line-height: 1.3;
+  }
+}
+
+.note,
+.muted {
+  color: rgba(0, 0, 0, 0.6);
+  font-size: 0.9em;
+  line-height: 1.4;
+}
+
+.figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0.8em 0 0;
+
+  div {
+    min-width: 120px;
+    padding: 10px 14px;
+    border-radius: 8px;
+    background-color: #f5f5f5;
+  }
+
+  dt {
+    color: rgba(0, 0, 0, 0.6);
+    font-size: 0.85em;
+    line-height: 1.4;
+  }
+
+  dd {
+    margin: 0;
+    font-size: 1.4em;
+    font-weight: 700;
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.chart {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.grid {
+  stroke: #e7e7e7;
+  stroke-width: 1;
+}
+
+.axis {
+  fill: rgba(0, 0, 0, 0.6);
+  font-size: 11px;
+}
+
+// Invisible stretches that carry each step's tooltip; larger than the line itself.
+.hit {
+  fill: transparent;
+
+  &:hover {
+    fill: rgba(37, 125, 224, 0.08);
+  }
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-bottom: 6px;
+  color: rgba(0, 0, 0, 0.7);
+  font-size: 0.85em;
+  line-height: 1.4;
+
+  span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  i {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+  }
+}
+
+.people {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95em;
+  line-height: 1.4;
+
+  th,
+  td {
+    padding: 8px 6px;
+    border-bottom: 1px solid #eee;
+    text-align: left;
+    vertical-align: middle;
+  }
+
+  thead th {
+    color: rgba(0, 0, 0, 0.6);
+    font-size: 0.85em;
+    font-weight: 600;
+  }
+
+  tbody th {
+    font-weight: 600;
+  }
+
+  td {
+    width: 35%;
+  }
+}
+
+.bar,
+.stack {
+  display: flex;
+  height: 8px;
+  margin-bottom: 4px;
+}
+
+.bar span {
+  min-width: 2px;
+  border-radius: 4px;
+}
+
+// A 2px gap between the segments, and rounded ends.
+.stack {
+  gap: 2px;
+
+  span {
+    min-width: 3px;
+
+    &:first-child {
+      border-radius: 4px 0 0 4px;
+    }
+
+    &:last-child {
+      border-radius: 0 4px 4px 0;
+    }
+
+    &:only-child {
+      border-radius: 4px;
+    }
+  }
+}
+
+.value {
+  color: rgba(0, 0, 0, 0.7);
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 600px) {
+  .people td {
+    width: auto;
+  }
+}

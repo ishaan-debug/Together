@@ -74,7 +74,15 @@ export const historyFileLink = (callApi: CallApi, id: string, fileId: string) =>
     "GET",
   );
 
-/** One past meeting: who attended and its chat. */
+/** A link that downloads a recording of a past meeting, working for a few minutes. */
+export const historyRecordingLink = (callApi: CallApi, id: string, recordingId: string) =>
+  request<FileLinkResponse>(
+    callApi,
+    `/meetings/history/${encodeURIComponent(id)}/recordings/${encodeURIComponent(recordingId)}`,
+    "GET",
+  );
+
+/** One past meeting: who attended, its chat, notes and recordings, and (for its creator) analytics. */
 export const historyDetail = (callApi: CallApi, id: string) =>
   request<HistoryDetail>(callApi, `/meetings/history/${encodeURIComponent(id)}`, "GET");
 

@@ -5,7 +5,20 @@
 // itself, not only by the app, so a bug or a manual edit cannot store bad data.
 
 import { sql } from "drizzle-orm";
-import { check, index, integer, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import {
+  bigint,
+  check,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from "drizzle-orm/pg-core";
+import type { TranscriptSegment } from "@together/shared";
 
 const createdAt = () => timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
 
@@ -156,6 +169,13 @@ export const meetingAttendees = pgTable(
     name: text("name").notNull(),
     joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow(),
     leftAt: timestamp("left_at", { withTimezone: true }),
+    // Meeting analytics (roadmap 3.10), saved when they leave. Talk time is how long their microphone
+    // carried speech; the quality counts are how many of the server's connection checks found it good,
+    // weak or poor.
+    talkMs: integer("talk_ms").notNull().default(0),
+    qualityGood: integer("quality_good").notNull().default(0),
+    qualityWeak: integer("quality_weak").notNull().default(0),
+    qualityPoor: integer("quality_poor").notNull().default(0),
   },
   (t) => [
     primaryKey({ name: "meeting_attendees_pkey", columns: [t.sessionId, t.participantId] }),
@@ -197,6 +217,39 @@ export const meetingFiles = pgTable(
   ],
 );
 
+/**
+ * Recordings of a session (roadmap 3.8). While "recording", each person's sound and video is saved on
+ * the server that holds the meeting as it arrives; "processing" makes them into one MP4, stored at
+ * recordings/<session id>/<id>.mp4; then "ready", or "failed". Deleted RECORDING_RETENTION_DAYS after
+ * they end, the stored video first.
+ */
+export const recordings = pgTable(
+  "recordings",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    sessionId: uuid("session_id")
+      .notNull()
+      .references(() => meetingSessions.id, { onDelete: "cascade" }),
+    startedByName: text("started_by_name").notNull(),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    status: text("status").notNull().default("recording"),
+    /** The server recording it, so a restarted server can mark what it left unfinished as failed. */
+    serverId: text("server_id").notNull(),
+    durationSeconds: integer("duration_seconds"),
+    size: bigint("size", { mode: "number" }),
+    /** Roadmap 3.9: "off" (the server does not transcribe), "pending", "ready" or "failed". */
+    transcriptStatus: text("transcript_status").notNull().default("off"),
+    transcript: jsonb("transcript").$type<TranscriptSegment[]>(),
+  },
+  (t) => [
+    index("recordings_session_idx").on(t.sessionId),
+    index("recordings_ended_idx").on(t.endedAt),
+    check("recordings_status_known", sql`${t.status} in ('recording', 'processing', 'ready', 'failed')`),
+    check("recordings_transcript_status_known", sql`${t.transcriptStatus} in ('off', 'pending', 'ready', 'failed')`),
+  ],
+);
+
 /** Chat sent during a session, kept with the session's history. */
 export const chatMessages = pgTable(
   "chat_messages",
@@ -221,3 +274,4 @@ export type Meeting = typeof meetings.$inferSelect;
 export type NewMeeting = typeof meetings.$inferInsert;
 export type MeetingSession = typeof meetingSessions.$inferSelect;
 export type MeetingFile = typeof meetingFiles.$inferSelect;
+export type Recording = typeof recordings.$inferSelect;

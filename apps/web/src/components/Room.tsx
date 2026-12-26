@@ -164,6 +164,7 @@ const Call = ({ roomId, pageRef }: { roomId: RoomId; pageRef: RefObject<HTMLDivE
       <CallNotice />
       {joined && !callError && (
         <div className={classes.notices}>
+          <RecordingIndicator />
           {(!serverOnline || callState === "reconnecting") && (
             <div className={classes.banner} role="status">
               <span className={classes.spinner} aria-hidden />
@@ -227,6 +228,31 @@ const HandNotice = () => {
 const ModerationNotice = () => {
   const { lastModeration } = useSocketContext();
   return <TimedNotice event={lastModeration} text={lastModeration?.text ?? ""} />;
+};
+
+/** Shown to everyone for as long as the meeting is recorded, with how long it has been. */
+const RecordingIndicator = () => {
+  const { recording } = useSocketContext();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!recording) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [recording]);
+  if (!recording) return null;
+  // The server's clock and ours may differ a little; never show a negative time.
+  const elapsed = Math.max(0, Math.floor((now - recording.since) / 1000));
+  const h = Math.floor(elapsed / 3600);
+  const m = Math.floor((elapsed % 3600) / 60);
+  const sec = String(elapsed % 60).padStart(2, "0");
+  const time = h > 0 ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+  return (
+    <div className={`${classes.notice} ${classes.recording}`} role="status" data-testid="recording-indicator">
+      <span className={classes.recordingDot} aria-hidden />
+      Recording <span aria-hidden>{time}</span>
+      <span className={classes.recordingBy}>· started by {recording.by}</span>
+    </div>
+  );
 };
 
 const HomeLink = () => (

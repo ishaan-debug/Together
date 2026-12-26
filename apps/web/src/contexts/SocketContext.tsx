@@ -28,6 +28,8 @@ import type {
   Reaction,
   ReactionError,
   ReactionEvent,
+  RecordingError,
+  RecordingState,
   Role,
   RoomId,
   SelfChange,
@@ -57,6 +59,7 @@ const noChanges = () => () => {};
 
 const JOIN_TIMEOUT_MS = 10000;
 const CHAT_TIMEOUT_MS = 10000;
+const RECORDING_TIMEOUT_MS = 15000;
 /** How long a reaction stays on screen (the tile's animation lasts as long). */
 export const REACTION_SHOW_MS = 4000;
 // After a reconnect, if rejoining fails because the server is busy or unreachable, try again this soon.
@@ -222,6 +225,12 @@ type SocketContextValue = {
   chat: ChatMessage[];
   /** Sends a chat message to everyone in the room. Resolves to null once the server has it, or why not. */
   sendChat: (text: string) => Promise<SendChatError | null>;
+  /** The recording going on in the meeting, if any (everyone sees it). */
+  recording: RecordingState | null;
+  /** Whether this server can record meetings; only the host may. */
+  canRecord: boolean;
+  /** Host only: start (true) or stop (false) recording. */
+  record: (on: boolean) => Promise<RecordingError | "offline" | null>;
   /** Whether files can be shared in this meeting, and how large (null: not on this server). */
   files: { maxBytes: number } | null;
   /** Uploads a file and posts it to the chat with `text`. `onProgress` gets 0–1 while it uploads. */
@@ -305,6 +314,8 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const [endedRoom, setEndedRoom] = useState<RoomId | null>(null);
   const [chat, setChat] = useState<ChatMessage[]>([]);
   const [files, setFiles] = useState<{ maxBytes: number } | null>(null);
+  const [recording, setRecording] = useState<RecordingState | null>(null);
+  const [canRecord, setCanRecord] = useState(false);
   const [reactions, setReactions] = useState<ReactionEvent[]>([]);
   const [lastHand, setLastHand] = useState<HandRaised | null>(null);
   const [locked, setLocked] = useState(false);
@@ -435,6 +446,10 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       // history is gone there, but the messages we already have stay on this page.
       setChat((current) => mergeChat(current, result.chat));
       setFiles(result.files);
+      setCanRecord(result.canRecord);
+      setRecording(result.recording);
+      // Everyone who joins while it records is told, not only those there when it started.
+      if (result.recording && !sameRoom) setLastModeration({ text: "This meeting is being recorded" });
       notesJoined(result.notes, sameRoom);
       setLocked(result.locked);
       setWaitingRoomOn(result.waitingRoom);
@@ -576,6 +591,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       setPeers([]);
       setChat([]);
       setFiles(null);
+      setRecording(null);
       notesCleared();
       setReactions([]);
       setWaiting([]);
@@ -609,6 +625,18 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       const who = selfRef.current?.role === "host" ? "You" : by;
       setLastModeration({ text: `${who} ${isLocked ? "locked" : "unlocked"} the meeting` });
     };
+    const onRecordingChanged = ({ recording: now, by }: { recording: RecordingState | null; by: string | null }) => {
+      if (!roomRef.current) return;
+      setRecording(now);
+      const who = by === null ? null : by === selfRef.current?.name && selfRef.current?.role === "host" ? "You" : by;
+      setLastModeration({
+        text: now
+          ? `${who ?? "The host"} started recording this meeting`
+          : who
+            ? `${who} stopped recording`
+            : "Recording stopped (it reached the longest a recording can be)",
+      });
+    };
     const onReaction = (reaction: ReactionEvent) => {
       if (!roomRef.current) return;
       setReactions((current) => [...current, reaction]);
@@ -635,6 +663,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         closeSession();
         setChat([]);
         setFiles(null);
+        setRecording(null);
         notesCleared();
         setWaiting([]);
         setRoom({ status: "error", id, error, limit });
@@ -662,6 +691,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         closeSession();
         setChat([]);
         setFiles(null);
+        setRecording(null);
         notesCleared();
         setWaiting([]);
         setRoom({ status: "error", id, error, limit });
@@ -690,6 +720,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     s.on("selfUpdated", onSelfUpdated);
     s.on("removed", onRemoved);
     s.on("roomLocked", onRoomLocked);
+    s.on("recordingChanged", onRecordingChanged);
     s.on("waitingRoomChanged", onWaitingRoomChanged);
     s.on("waitingList", onWaitingList);
     s.on("admitted", onAdmitted);
@@ -716,6 +747,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
       s.off("selfUpdated", onSelfUpdated);
       s.off("removed", onRemoved);
       s.off("roomLocked", onRoomLocked);
+      s.off("recordingChanged", onRecordingChanged);
       s.off("waitingRoomChanged", onWaitingRoomChanged);
       s.off("waitingList", onWaitingList);
       s.off("admitted", onAdmitted);
@@ -750,6 +782,7 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
     setLastLeft(null);
     setChat([]);
     setFiles(null);
+    setRecording(null);
     notesCleared();
     setReactions([]);
     setLastHand(null);
@@ -802,6 +835,18 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
   const admitParticipant = useCallback((id: string) => moderate("admitParticipant", { id }), [moderate]);
   const denyParticipant = useCallback((id: string) => moderate("denyParticipant", { id }), [moderate]);
   const stopShareOf = useCallback((id: ParticipantId) => moderate("stopShare", { id }), [moderate]);
+
+  /** Host only: starts or stops recording. Everyone, us included, hears of it as recordingChanged. */
+  const record = useCallback((on: boolean) => {
+    const s = getSocket();
+    if (!roomRef.current || !s.connected) return Promise.resolve<RecordingError | "offline" | null>("offline");
+    return new Promise<RecordingError | "offline" | null>((resolve) => {
+      // Starting waits for the database, so it may take a moment longer than other requests.
+      s.timeout(RECORDING_TIMEOUT_MS).emit(on ? "startRecording" : "stopRecording", {}, (err, reply) =>
+        resolve(err ? "offline" : reply.ok ? null : reply.error),
+      );
+    });
+  }, []);
 
   const applyQuality = useCallback((next: VideoQuality) => {
     const current = qualityRef.current;
@@ -995,6 +1040,9 @@ export function SocketContextProvider({ children }: { children: ReactNode }) {
         chat,
         sendChat,
         files,
+        recording,
+        canRecord,
+        record,
         shareFile,
         downloadFile,
         notes: {

@@ -11,6 +11,7 @@ import {
   MicrophoneSlash,
   MonitorArrowUp,
   PhoneDisconnect,
+  Record,
   Smiley,
   Users,
   VideoCamera,
@@ -32,10 +33,22 @@ type Panel = "settings" | "people" | "chat" | "notes" | "reactions";
 /** How long your connection must stay poor before audio only is suggested. */
 const AUDIO_ONLY_HINT_MS = 10_000;
 
+const RECORD_PROBLEMS = {
+  offline: "Couldn't reach the server. Check your connection and try again.",
+  "not-in-room": "You're not in the meeting any more.",
+  "not-allowed": "Only the host can record.",
+  unavailable: "Recording isn't available right now.",
+  already: "Someone else just changed the recording. Try again.",
+  "too-fast": "Wait a moment before trying again.",
+} as const;
+
 /** How long a new message shows above the control bar while the chat is closed. */
 const PREVIEW_MS = 5000;
 
-/** The call's control bar: microphone, camera, people, chat, reactions and hand, device settings and hang up. */
+/**
+ * The call's control bar: microphone, camera, screen, recording (the host), people, chat, notes,
+ * reactions and hand, device settings and hang up.
+ */
 const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDivElement | null> }) => {
   const {
     hangUp,
@@ -50,6 +63,9 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
     stopShare,
     audioOnly,
     setAudioOnly,
+    recording,
+    canRecord,
+    record,
   } = useSocketContext();
   // A poor connection for a while: suggest audio only, once (until the connection recovers).
   const [suggestAudioOnly, setSuggestAudioOnly] = useState(false);
@@ -70,6 +86,17 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
     if (sharing) return stopShare();
     // Someone else may be presenting: starting takes over (they are told).
     void startShare().then(setShareError);
+  };
+  // Only the host records, and only where the server can.
+  const isHost = self?.role === "host";
+  const [recordBusy, setRecordBusy] = useState(false);
+  const toggleRecording = () => {
+    setShareError(null);
+    setRecordBusy(true);
+    void record(!recording).then((error) => {
+      setRecordBusy(false);
+      if (error) setShareError(RECORD_PROBLEMS[error]);
+    });
   };
   const handUp = self?.hand != null;
   const { width } = useWindowDimensions();
@@ -156,6 +183,19 @@ const VideoController = ({ constraintsRef }: { constraintsRef: RefObject<HTMLDiv
             data-testid="share-button"
           >
             <MonitorArrowUp weight={sharing ? "fill" : "bold"} />
+          </button>
+        )}
+        {isHost && canRecord && (
+          <button
+            className={recording ? classes.recording : undefined}
+            aria-label={recording ? "Stop recording" : "Record"}
+            aria-pressed={recording !== null}
+            title={recording ? "Stop recording the meeting" : "Record the meeting (everyone is told)"}
+            disabled={recordBusy}
+            onClick={toggleRecording}
+            data-testid="record-button"
+          >
+            <Record weight={recording ? "fill" : "bold"} />
           </button>
         )}
         <button

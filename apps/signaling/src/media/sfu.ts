@@ -35,6 +35,8 @@ type RouterData = {
   speakers?: types.ActiveSpeakerObserver;
   /** The participant who spoke last, once anyone has. */
   activeSpeaker?: string;
+  /** Says whose microphones carry speech, for talk time in the meeting's analytics (roadmap 3.10). */
+  levels?: types.AudioLevelObserver;
 };
 export type Router = types.Router<RouterData>;
 
@@ -46,6 +48,21 @@ export type ProducerData = { participantId: string; source: MediaSource };
 const SPEAKER_INTERVAL_MS = 300;
 
 let speakerListener: ((roomId: RoomId, participantId: string) => void) | undefined;
+
+/**
+ * How often, in milliseconds, the level observer says who is talking: each microphone above
+ * TALK_THRESHOLD_DB in a period counts as TALK_INTERVAL_MS of talk time. -50 dBov is quiet speech;
+ * a silent room's background noise is below it.
+ */
+export const TALK_INTERVAL_MS = 500;
+const TALK_THRESHOLD_DB = -50;
+
+let talkListener: ((roomId: RoomId, participantIds: string[]) => void) | undefined;
+
+/** Called every TALK_INTERVAL_MS with whose microphones carried speech in a room in that period. */
+export function onTalking(listener: (roomId: RoomId, participantIds: string[]) => void) {
+  talkListener = listener;
+}
 
 /** Called whenever a room's active speaker changes. */
 export function onActiveSpeaker(listener: (roomId: RoomId, participantId: string) => void) {
@@ -114,7 +131,7 @@ export function routerFor(roomId: RoomId): Promise<Router> {
   return entry.promise;
 }
 
-/** A router with its speaker observer, which closes with it. */
+/** A router with its speaker and level observers, which close with it. */
 async function createRoomRouter(roomId: RoomId, index: number): Promise<Router> {
   const router = await workers[index].worker.createRouter<RouterData>({
     mediaCodecs: MEDIA_CODECS,
@@ -128,6 +145,18 @@ async function createRoomRouter(roomId: RoomId, index: number): Promise<Router> 
       speakerListener?.(roomId, participantId);
     });
     router.appData.speakers = speakers;
+    const levels = await router.createAudioLevelObserver({
+      maxEntries: 100,
+      threshold: TALK_THRESHOLD_DB,
+      interval: TALK_INTERVAL_MS,
+    });
+    levels.on("volumes", (volumes) =>
+      talkListener?.(
+        roomId,
+        volumes.map((v) => (v.producer.appData as ProducerData).participantId),
+      ),
+    );
+    router.appData.levels = levels;
   } catch (error) {
     router.close();
     throw error;

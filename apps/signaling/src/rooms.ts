@@ -28,6 +28,10 @@
 // joins and closed when the last one leaves, and each member's transports, microphone and camera live
 // on it (media/handlers.ts). A member whose connection drops keeps their media too: it does not go
 // through this connection, so the call carries on while they reconnect.
+//
+// The host may record the meeting (media/recorder.ts); everyone in it, and everyone who joins while
+// it records, is shown that it is. The server also measures each member's talk time and connection
+// quality for the meeting's analytics (roadmap 3.10), saved with the history when they leave.
 
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Server, Socket } from "socket.io";
@@ -40,6 +44,7 @@ import {
   SHARE_SOURCES,
   WAITING_ROOM_LIMIT,
   type ChatReply,
+  type RecordingReply,
   type FileLinkReply,
   type NotesReply,
   type ShareFileReply,
@@ -69,7 +74,7 @@ import { chatHistory, forgetChat, postChat } from "./chat.js";
 import { confirmUpload, fileSharing, forgetUploads, linkFor, requestUpload } from "./files.js";
 import { editNotes, forgetNotes, notesOf } from "./notes.js";
 import { holdMeeting, releaseMeeting, type ServerLoad } from "./cluster.js";
-import { attended, attendeeLeft, chatSent, roomClosed, roomOpened } from "./meetings/history.js";
+import { attended, attendeeLeft, chatSent, roomClosed, roomOpened, sessionIdOf } from "./meetings/history.js";
 import {
   allowEvent,
   EVENT_LIMITS,
@@ -90,7 +95,15 @@ import {
   type MemberMedia,
 } from "./media/handlers.js";
 import { connectionScore, qualityOf } from "./media/quality.js";
-import { closeRouter, onActiveSpeaker, routerFor, type Router } from "./media/sfu.js";
+import {
+  onRecordingStopped,
+  recordingAvailable,
+  recordingOf,
+  startRecording,
+  stopRecording,
+  type TrackOwner,
+} from "./media/recorder.js";
+import { closeRouter, onActiveSpeaker, onTalking, routerFor, TALK_INTERVAL_MS, type Router } from "./media/sfu.js";
 import { canModerate, mustWait, newRoomRules, nextHost, roleForNewcomer, type RoomRules } from "./roles.js";
 
 export type Member = {
@@ -127,6 +140,9 @@ export type Member = {
   network: NetworkQuality;
   /** A different level seen at the last check, not yet announced: it must hold for two checks. */
   networkPending: NetworkQuality | null;
+  /** For the analytics: how long their microphone carried speech, and what each connection check found. */
+  talkMs: number;
+  quality: Record<NetworkQuality, number>;
 };
 
 /** Each person may send this many reactions in any window of this length; more are refused ("too-fast"). */
@@ -224,6 +240,8 @@ export function watchNetworkQuality(io: AppServer) {
     for (const room of rooms.values())
       for (const member of room.values()) {
         const score = member.socketId ? connectionScore(member.sfu) : null;
+        // Each check with media flowing counts towards the analytics.
+        if (score !== null) member.quality[qualityOf(score)]++;
         // Nothing to judge by (no media flowing, or reconnecting): keep what the room was told.
         const level = score === null ? member.network : qualityOf(score);
         if (level === member.network) {
@@ -242,10 +260,28 @@ export function watchNetworkQuality(io: AppServer) {
   }, NETWORK_CHECK_MS).unref();
 }
 
-/** Tells everyone in a room, the speaker included, who is speaking now. Registered once at startup. */
+/**
+ * Tells everyone in a room, the speaker included, who is speaking now, and adds up everyone's talk
+ * time. Registered once at startup.
+ */
 export function announceActiveSpeakers(io: AppServer) {
   onActiveSpeaker((roomId, id) => {
     for (const m of rooms.get(roomId)?.values() ?? []) if (m.socketId) io.to(m.socketId).emit("activeSpeaker", { id });
+  });
+  onTalking((roomId, ids) => {
+    const room = rooms.get(roomId);
+    for (const id of ids) {
+      const member = room?.get(id);
+      if (member) member.talkMs += TALK_INTERVAL_MS;
+    }
+  });
+}
+
+/** Tells a room the server stopped its recording by itself. Registered once at startup. */
+export function announceRecordingStops(io: AppServer) {
+  onRecordingStopped((roomId) => {
+    for (const m of rooms.get(roomId)?.values() ?? [])
+      if (m.socketId) io.to(m.socketId).emit("recordingChanged", { recording: null, by: null });
   });
 }
 
@@ -268,6 +304,8 @@ const joinSuccess = (member: Member): JoinSuccess => ({
   resume: member.resume,
   notes: notesOf(member.roomId),
   files: fileSharing(),
+  recording: recordingOf(member.roomId),
+  canRecord: recordingAvailable(),
 });
 
 export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
@@ -362,8 +400,10 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
     byResume.delete(member.resume);
     // Their copies on everyone else's side close too (consumerClosed follows peerLeft).
     closeMemberMedia(member.sfu);
-    attendeeLeft(member.roomId, member.id);
+    attendeeLeft(member.roomId, member.id, { talkMs: member.talkMs, quality: member.quality });
     if (room.size === 0) {
+      // The meeting is over: so is its recording, before its media closes.
+      stopRecording(member.roomId);
       roomClosed(member.roomId);
       rooms.delete(member.roomId);
       roomRules.delete(member.roomId);
@@ -444,6 +484,8 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
       mutedBy: null,
       network: "good",
       networkPending: null,
+      talkMs: 0,
+      quality: { good: 0, weak: 0, poor: 0 },
     };
     if (!rooms.has(roomId)) {
       rooms.set(roomId, new Map());
@@ -644,6 +686,47 @@ export function registerRoomHandlers(io: AppServer, socket: AppSocket) {
       const { reply: result, changed } = editNotes(member.roomId, payload);
       if (changed) notifyRoom(member, (to) => to.emit("notesUpdated", { ...changed, by: member.name }));
       reply(result);
+    }),
+  );
+
+  // Recording (media/recorder.ts): only the host starts and stops it, and everyone in the room is told.
+  const tellRecording = (member: Member) => {
+    const recording = recordingOf(member.roomId);
+    for (const m of rooms.get(member.roomId)?.values() ?? [])
+      socketOf(m)?.emit("recordingChanged", { recording, by: member.name });
+  };
+
+  socket.on("startRecording", (_payload, ack) =>
+    inOrder(async () => {
+      const reply = (result: RecordingReply) => (typeof ack === "function" ? ack(result) : undefined);
+      const { member } = socket.data;
+      if (!member) return reply({ ok: false, error: "not-in-room" });
+      if (member.role !== "host") return reply({ ok: false, error: "not-allowed" });
+      const roomId = member.roomId;
+      // Whatever is being sent when it starts, by everyone in the room then.
+      const sending = () =>
+        [...(rooms.get(roomId)?.values() ?? [])].flatMap((m) =>
+          [...m.sfu.producers].map(([source, producer]) => {
+            const owner: TrackOwner = { participantId: m.id, name: m.name, source };
+            return { producer, owner };
+          }),
+        );
+      const result = await startRecording(roomId, member.router, await sessionIdOf(roomId), member.name, sending);
+      if (result !== "started") return reply({ ok: false, error: result });
+      tellRecording(member);
+      reply({ ok: true });
+    }),
+  );
+
+  socket.on("stopRecording", (_payload, ack) =>
+    inOrder(() => {
+      const reply = (result: RecordingReply) => (typeof ack === "function" ? ack(result) : undefined);
+      const { member } = socket.data;
+      if (!member) return reply({ ok: false, error: "not-in-room" });
+      if (member.role !== "host") return reply({ ok: false, error: "not-allowed" });
+      if (!stopRecording(member.roomId)) return reply({ ok: false, error: "already" });
+      tellRecording(member);
+      reply({ ok: true });
     }),
   );
 

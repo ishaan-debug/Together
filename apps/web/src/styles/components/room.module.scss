@@ -101,6 +101,39 @@
   color: #3d2e00;
 }
 
+// The meeting is being recorded: shown to everyone, all the time it is.
+.recording {
+  background-color: #c62828;
+  color: #fff;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.recordingDot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background-color: #fff;
+  animation: blink 1.6s ease-in-out infinite;
+}
+
+.recordingBy {
+  font-weight: 400;
+  opacity: 0.85;
+}
+
+@keyframes blink {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recordingDot {
+    animation: none;
+  }
+}
+
 .spinner {
   width: 14px;
   height: 14px;
